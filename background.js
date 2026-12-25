@@ -1,13 +1,117 @@
 // ============================================================
-//  智能截图助手 Pro v2.3 — Background Service Worker
+//  智能截图助手 Pro v2.4 — Background Service Worker
 //  核心特性：
-//  1. Groq VPN 稳定容灾路由（直连/自定义 → 自动切 GAS 后端中转），免额外访问令牌。
-//  2. 受限文档支持：后台直接读取本地配置的 GCP 服务账号 JSON 随上传发给 GAS。
-//  3. 全局串行排队 + 作废任务取消 + 429 自动重试 + 长文本分块翻译防截断。
-//  4. 最小权限与来源校验，OCR 留空自动兼容免费公共 Key，填专属 Key 更稳更快。
+//  1. 多 AI 引擎自由切换与自动容灾：Google Gemini（小语种语音直出识别+翻译+视觉 OCR 兜底）、
+//     NVIDIA NIM（强力大模型翻译）、Groq（Whisper + Llama）与 Google 免费翻译。
+//  2. 全通道 VPN 稳定容灾（直连/自定义 → 自动切 GAS 后端中转），免额外访问令牌。
+//  3. 受限文档支持：后台直接读取本地配置的 GCP 服务账号 JSON 随上传发给 GAS。
+//  4. 全局串行排队 + 作废任务取消 + 429 自动重试 + 长文本分块翻译防截断/防吞字。
 // ============================================================
 
-const DEFAULT_GROQ_BASE = "https://api.groq.com/openai/v1";
+const DEFAULT_GROQ_BASE   = "https://api.groq.com/openai/v1";
+const DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
+const DEFAULT_NVIDIA_BASE = "https://integrate.api.nvidia.com/v1";
+
+const GEMINI_FALLBACK_FLASH_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-flash-lite-latest",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+  "gemini-flash-latest"
+];
+
+function isRetiredGeminiModel(modelId) {
+  return /^gemini-[12](?:\.\d+)?(?:-|$)/i.test(String(modelId || "").trim());
+}
+
+const ALLOWED_SUBTITLE_CDN_DOMAINS = [
+  "youtube.com",
+  "googlevideo.com",
+  "tiktok.com",
+  "tiktokcdn.com",
+  "tiktokcdn-us.com",
+  "tiktokcdn-eu.com",
+  "tiktokv.com",
+  "ttwstatic.com",
+  "byteoversea.com",
+  "ibytedtos.com",
+  "fbcdn.net",
+  "fbsbx.com",
+  "facebook.com",
+  "cdninstagram.com",
+  "instagram.com"
+];
+
+const DEFAULT_NVIDIA_MODEL = "meta/llama-3.3-70b-instruct";
+
+// ── 智能 AI Key 池自动识别与轮询游标（同平台多 Key 自动接力防限流）──
+const keyPoolCursor = { gemini: 0, nvidia: 0, groq: 0, ocr: 0 };
+
+function detectApiKeyType(rawToken) {
+  let s = String(rawToken || "").trim();
+  if (!s) return null;
+  s = s.replace(/^["'`(<\[{（【]+|["'`>\]})）】.,;，；]+$/g, "").trim();
+  if (!s) return null;
+
+  if (/^ocr\s*[:=]\s*/i.test(s)) {
+    const k = s.replace(/^ocr\s*[:=]\s*/i, "").trim();
+    return k.length >= 6 ? { type: "ocr", key: k } : null;
+  }
+  // 剥离常见复制带上的标签前缀（如 "Gemini: AIza..."、"key=gsk_..."）
+  const stripped = s.replace(/^(?:google|gemini|nvidia|nim|groq|api[_-]?key|key)\s*[:=]\s*/i, "").trim();
+  const k = stripped || s;
+
+  if (/^AIza[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "gemini", key: k };
+  if (/^nvapi-[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "nvidia", key: k };
+  if (/^gsk_[0-9A-Za-z0-9_-]{20,}$/.test(k)) return { type: "groq", key: k };
+  if (/^helloworld$/i.test(k) || /^K\d{10,20}$/.test(k) || /^OCRS[0-9A-Za-z]{8,24}$/i.test(k) || /^[0-9a-f]{10,16}$/i.test(k)) {
+    return { type: "ocr", key: k };
+  }
+  return null;
+}
+
+function getPooledKeys(cfg) {
+  const buckets = { gemini: [], nvidia: [], groq: [], ocr: [] };
+  const seen = new Set();
+  const pushUnique = (type, key) => {
+    const k = typeof key === "string" ? key.trim() : "";
+    if (!k || !buckets[type] || seen.has(k)) return;
+    seen.add(k);
+    buckets[type].push(k);
+  };
+
+  if (Array.isArray(cfg?.aiKeyPool)) {
+    for (const item of cfg.aiKeyPool) {
+      if (typeof item === "string") {
+        const d = detectApiKeyType(item);
+        if (d) pushUnique(d.type, d.key);
+      } else if (item && typeof item === "object" && typeof item.key === "string") {
+        const k = item.key.trim();
+        const t = ["gemini", "nvidia", "groq", "ocr"].includes(item.type) ? item.type : (detectApiKeyType(k)?.type || "");
+        if (t && k) pushUnique(t, k);
+      }
+    }
+  } else {
+    // 兼容旧版单 Key 字段（仅在尚未初始化 aiKeyPool 时兜底）
+    if (cfg?.geminiKey) pushUnique("gemini", cfg.geminiKey);
+    if (cfg?.nvidiaKey) pushUnique("nvidia", cfg.nvidiaKey);
+    if (cfg?.groqKey)   pushUnique("groq", cfg.groqKey);
+    if (cfg?.visionKey) pushUnique("ocr", cfg.visionKey);
+  }
+  return buckets;
+}
+
+function orderKeysFromCursor(keys, type) {
+  if (!Array.isArray(keys) || keys.length <= 1) return keys || [];
+  const start = (keyPoolCursor[type] || 0) % keys.length;
+  return keys.slice(start).concat(keys.slice(0, start));
+}
+
+function markKeyHealthy(keys, type, keyVal) {
+  const idx = Array.isArray(keys) ? keys.indexOf(keyVal) : -1;
+  if (idx >= 0) keyPoolCursor[type] = idx;
+}
 
 const ALLOWED_CONTENT_DOMAINS = [
   "facebook.com",
@@ -157,6 +261,7 @@ function createSerialQueue(defaultIntervalMs) {
 
 const ocrQueue  = createSerialQueue(1200);
 const groqQueue = createSerialQueue(400);
+const aiQueue   = createSerialQueue(350);
 
 // ── 存储与权限辅助 ────────────────────────────────────────────
 function getStorage(keys) {
@@ -370,7 +475,7 @@ function formatFriendlyGroqError(httpStatus, errMessage, rawText, routeLabel) {
   const lower = raw.toLowerCase();
 
   if (httpStatus === 401 || lower.includes("invalid api key") || lower.includes("invalid_api_key")) {
-    return "鉴权失败 (401)：请检查 Groq Key、中转访问令牌或 GAS 访问令牌是否正确";
+    return "鉴权失败 (401)：请检查 Groq Key 或中转访问令牌是否正确";
   }
   if (httpStatus === 429 || lower.includes("rate limit") || lower.includes("too many requests")) {
     return "Groq 触发频率/配额限制 (429)，请稍等几秒后重试";
@@ -458,7 +563,7 @@ async function executeGroqHttpRoute({ routeType, routeLabel, baseUrl, proxyToken
       const audioBlob = new Blob([byteArray], { type: cleanMime });
       const formData = new FormData();
       formData.append("file", audioBlob, "video_audio." + ext);
-      formData.append("model", model || "whisper-large-v3-turbo");
+      formData.append("model", model || "whisper-large-v3");
       formData.append("response_format", "verbose_json");
       formData.append("temperature", "0");
 
@@ -470,7 +575,7 @@ async function executeGroqHttpRoute({ routeType, routeLabel, baseUrl, proxyToken
     }
 
     try {
-      const timeoutMs = kind === "transcribe" ? 120000 : (kind === "chat" ? 60000 : 20000);
+      const timeoutMs = kind === "transcribe" ? 35000 : (kind === "chat" ? 30000 : 12000);
       const resp = await managedFetch(url, fetchOptions, requestId, timeoutMs);
       const rawText = await resp.text();
       let parsed = null;
@@ -542,7 +647,7 @@ async function executeGroqGasRoute({ gasUrl, groqKey, kind, payload, audioBase64
   } else if (kind === "transcribe") {
     bodyObj.audioBase64 = audioBase64;
     bodyObj.mimeType = mimeType || "audio/webm";
-    bodyObj.model = model || "whisper-large-v3-turbo";
+    bodyObj.model = model || "whisper-large-v3";
   }
 
   const maxAttempts = 3;
@@ -551,7 +656,7 @@ async function executeGroqGasRoute({ gasUrl, groqKey, kind, payload, audioBase64
       return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
     }
     try {
-      const timeoutMs = kind === "transcribe" ? 150000 : 60000;
+      const timeoutMs = kind === "transcribe" ? 65000 : 40000;
       const resp = await managedFetch(validatedGasUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -753,6 +858,990 @@ async function callGroqWithFailover(params, allowOverride) {
   return lastRes || { ok: false, error: "无可用 Groq 通道", attempts };
 }
 
+// ============================================================
+//  Google Gemini 引擎（语音直出识别+翻译 / 文本翻译 / 视觉 OCR 兜底）
+//  支持直连 + GAS 后端自动容灾（自动绕开 VPN 地区限制 / 403）+ 动态探测可用 Flash 模型
+// ============================================================
+
+function extractPreferredGeminiFlashModels(modelsData) {
+  const list = Array.isArray(modelsData?.models) ? modelsData.models : [];
+  const candidates = [];
+  for (const m of list) {
+    const rawName = typeof m?.name === "string" ? m.name.replace(/^models\//i, "").trim() : "";
+    if (!rawName || !/^gemini-/i.test(rawName)) continue;
+    if (isRetiredGeminiModel(rawName)) continue;
+    const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+    if (!methods.includes("generateContent")) continue;
+    const lower = rawName.toLowerCase();
+    if (!lower.includes("flash")) continue;
+    if (/(embedding|tts|imagen|image-gen|image-preview|veo|robotics|computer-use|native-audio|live|aqa|bisociat)/i.test(lower)) {
+      continue;
+    }
+    candidates.push(rawName);
+  }
+  const scoreModel = (id) => {
+    const l = id.toLowerCase();
+    const vm = l.match(/^gemini-(\d+)(?:\.(\d+))?/);
+    let score = vm ? (parseInt(vm[1], 10) * 100 + parseInt(vm[2] || "0", 10) * 10) : 100;
+    // 默认优先极速低延迟的 Flash-Lite 系列（避开旗舰思考模型免费层重排队），标准 Flash 作为备选
+    if (l.includes("lite")) score += 500;
+    if (l.includes("latest")) score += 5;
+    if (l.includes("preview") || l.includes("exp")) score -= 8;
+    return score;
+  };
+  const unique = [...new Set(candidates)];
+  unique.sort((a, b) => scoreModel(b) - scoreModel(a));
+  return unique;
+}
+
+function isGeminiFailoverError(httpStatus, errMessage, rawText) {
+  const combined = ((errMessage || "") + " " + (rawText || "")).toLowerCase();
+  if (httpStatus === 401 || httpStatus === 404 || httpStatus === 413) return false;
+  if (combined.includes("api key not valid") || combined.includes("api_key_invalid")) return false;
+  if (combined.includes("location is not supported") || combined.includes("user location")) return true;
+  return isVpnOrNetworkBlockError(httpStatus, errMessage, rawText);
+}
+
+function isGeminiModelNotFoundError(httpStatus, errMessage) {
+  const lower = (errMessage || "").toLowerCase();
+  return (
+    httpStatus === 404 ||
+    lower.includes("not found") ||
+    lower.includes("is not supported for generatecontent") ||
+    lower.includes("deprecated") ||
+    lower.includes("no longer available")
+  );
+}
+
+function formatFriendlyGeminiError(httpStatus, errMessage, rawText, routeLabel) {
+  const raw = errMessage || rawText || ("HTTP " + httpStatus);
+  const lower = raw.toLowerCase();
+  if (httpStatus === 401 || lower.includes("api key not valid") || lower.includes("api_key_invalid")) {
+    return "Gemini Key 无效 (401/400)：请检查「🔍 OCR/AI」中填写的 Google Gemini Key (AIza...)";
+  }
+  if (lower.includes("location is not supported") || lower.includes("user location")) {
+    return `【${routeLabel}】当前 VPN 节点地区不支持 Gemini 直连，请配置 GAS 链接并保持「自动容灾」或切换「仅 GAS 后端中转」`;
+  }
+  if (httpStatus === 429 || lower.includes("resource_exhausted") || lower.includes("quota") || lower.includes("rate limit")) {
+    return "Gemini 触发免费配额/频率限制 (429)，请稍等片刻或切换到 Flash-Lite / 备选引擎";
+  }
+  if (httpStatus === 404 || lower.includes("not found")) {
+    return `【${routeLabel}】所选 Gemini 模型不可用 (404)，请点击「一键测试 Gemini Key」自动探测最新可用模型`;
+  }
+  return `【${routeLabel}】${raw.substring(0, 260)}`;
+}
+
+async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, requestId, fastFail429 }) {
+  const routeLabel = "直连 Gemini";
+  const cleanModel = (model || "").replace(/^models\//i, "").trim();
+  const url = kind === "test"
+    ? `${DEFAULT_GEMINI_BASE}/models?pageSize=100`
+    : `${DEFAULT_GEMINI_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+
+  const maxAttempts = fastFail429 ? 1 : 2;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (isCancelled(requestId)) {
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+    }
+    try {
+      const fetchOpts = kind === "test"
+        ? {
+            method: "GET",
+            headers: { "x-goog-api-key": geminiKey, "Accept": "application/json" }
+          }
+        : {
+            method: "POST",
+            headers: {
+              "x-goog-api-key": geminiKey,
+              "Content-Type": "application/json",
+              "Accept": "application/json"
+            },
+            body: JSON.stringify(payload)
+          };
+      const timeoutMs = kind === "test" ? 10000 : 30000;
+      const resp = await managedFetch(url, fetchOpts, requestId, timeoutMs);
+      const rawText = await resp.text();
+      let parsed = null;
+      try { parsed = JSON.parse(rawText); } catch (e) {}
+
+      if (resp.status === 429 && attempt < maxAttempts - 1) {
+        await sleep(1200, requestId);
+        continue;
+      }
+      if (resp.ok && parsed) {
+        return { ok: true, httpStatus: resp.status, data: parsed, routeLabel };
+      }
+      const apiErrMsg = parsed?.error?.message || parsed?.message || "";
+      return {
+        ok: false,
+        httpStatus: resp.status,
+        data: parsed,
+        rawErr: apiErrMsg || rawText.substring(0, 300),
+        error: formatFriendlyGeminiError(resp.status, apiErrMsg, rawText, routeLabel),
+        routeLabel,
+        shouldFailover: isGeminiFailoverError(resp.status, apiErrMsg, rawText)
+      };
+    } catch (err) {
+      if (err && err.isCancelled) {
+        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      }
+      return {
+        ok: false,
+        httpStatus: 0,
+        rawErr: err?.message || String(err),
+        error: `【${routeLabel}】网络请求失败：${err?.message || String(err)}`,
+        routeLabel,
+        shouldFailover: true
+      };
+    }
+  }
+}
+
+async function executeGeminiGasRoute({ gasUrl, geminiKey, kind, model, payload, requestId, fastFail429 }) {
+  const routeLabel = "GAS 后端中转 (Gemini)";
+  let validatedGasUrl;
+  try {
+    validatedGasUrl = validateGasUrl(gasUrl);
+  } catch (e) {
+    return { ok: false, httpStatus: 0, error: e.message, routeLabel, shouldFailover: false };
+  }
+  const bodyObj = kind === "test"
+    ? { action: "geminiTest", geminiKey }
+    : { action: "geminiGenerate", geminiKey, model: (model || "").replace(/^models\//i, "").trim(), payload };
+
+  const maxAttempts = fastFail429 ? 1 : 2;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (isCancelled(requestId)) {
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+    }
+    try {
+      const resp = await managedFetch(validatedGasUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj)
+      }, requestId, kind === "test" ? 18000 : 48000);
+
+      const rawText = await resp.text();
+      let gasJson = null;
+      try { gasJson = JSON.parse(rawText); } catch (e) {}
+      if (!gasJson) {
+        return {
+          ok: false,
+          httpStatus: resp.status,
+          error: "【GAS 后端中转】返回了非 JSON 内容，请确认 GAS 已部署为「所有人」且为 v2.4 新版",
+          routeLabel,
+          shouldFailover: false
+        };
+      }
+      if (gasJson.status === "error" && typeof gasJson.message === "string" &&
+          (gasJson.message.includes("不支持的操作类型") || gasJson.message.includes("网盘根文件夹 ID"))) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          error: "【GAS 后端中转】检测到您部署的 apps_script.gs 仍是旧版，请粘贴 v2.4 版代码并点击「管理部署 → 新版本」更新后再试",
+          routeLabel,
+          shouldFailover: false
+        };
+      }
+      const upstreamCode = gasJson.httpCode || (gasJson.ok ? 200 : 500);
+      if (upstreamCode === 429 && attempt < maxAttempts - 1) {
+        await sleep(2000 * (attempt + 1), requestId);
+        continue;
+      }
+      if (gasJson.ok && gasJson.data) {
+        return { ok: true, httpStatus: upstreamCode, data: gasJson.data, routeLabel };
+      }
+      const apiErrMsg = gasJson.data?.error?.message || gasJson.message || gasJson.raw || "";
+      return {
+        ok: false,
+        httpStatus: upstreamCode,
+        data: gasJson.data,
+        rawErr: apiErrMsg,
+        error: formatFriendlyGeminiError(upstreamCode, apiErrMsg, gasJson.raw || "", routeLabel),
+        routeLabel,
+        shouldFailover: false
+      };
+    } catch (err) {
+      if (err && err.isCancelled) {
+        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      }
+      return {
+        ok: false,
+        httpStatus: 0,
+        error: `【${routeLabel}】连接 GAS 失败：${err?.message || String(err)}`,
+        routeLabel,
+        shouldFailover: false
+      };
+    }
+  }
+}
+
+async function callGeminiWithFailover(params, allowOverride) {
+  const cfg = await getStorage(["geminiKey", "geminiRouteMode", "gasUrl"]);
+  const useOverride = Boolean(allowOverride);
+  const geminiKey = ((useOverride && params.geminiKey != null ? params.geminiKey : cfg.geminiKey) || "").trim();
+  const mode      = ((useOverride && params.geminiRouteMode ? params.geminiRouteMode : cfg.geminiRouteMode) || "auto").trim();
+  const rawGasUrl = ((useOverride && params.gasUrl != null ? params.gasUrl : cfg.gasUrl) || "").trim();
+
+  if (!geminiKey) {
+    return { ok: false, error: "未配置 Google Gemini Key，请在插件「🔍 OCR/AI」填写", attempts: [] };
+  }
+
+  let gasUrl = "";
+  if (rawGasUrl) {
+    try { gasUrl = validateGasUrl(rawGasUrl); } catch (e) {
+      if (mode === "gas") return { ok: false, error: e.message, attempts: [] };
+    }
+  }
+
+  const routes = [];
+  if (mode === "direct") {
+    routes.push({ type: "direct", label: "直连 Gemini" });
+  } else if (mode === "gas") {
+    if (!gasUrl) return { ok: false, error: "已选仅 GAS 后端中转，但尚未填写有效的 GAS 部署链接", attempts: [] };
+    routes.push({ type: "gas", label: "GAS 后端中转 (Gemini)" });
+  } else {
+    routes.push({ type: "direct", label: "直连 Gemini" });
+    if (gasUrl) routes.push({ type: "gas", label: "GAS 后端中转 (Gemini)" });
+  }
+
+  const attempts = [];
+  let lastRes = null;
+  for (const r of routes) {
+    if (isCancelled(params.requestId)) {
+      return { ok: false, cancelled: true, error: "请求已取消", attempts };
+    }
+    const startMs = Date.now();
+    const res = r.type === "gas"
+      ? await executeGeminiGasRoute({ gasUrl, geminiKey, kind: params.kind, model: params.model, payload: params.payload, requestId: params.requestId, fastFail429: params.fastFail429 })
+      : await executeGeminiDirectRoute({ geminiKey, kind: params.kind, model: params.model, payload: params.payload, requestId: params.requestId, fastFail429: params.fastFail429 });
+    const latencyMs = Date.now() - startMs;
+    attempts.push({ route: r.label, ok: Boolean(res.ok), httpStatus: res.httpStatus || 0, latencyMs, error: res.ok ? "" : (res.error || "") });
+    lastRes = { ...res, latencyMs, attempts };
+    if (res.ok || res.cancelled || !res.shouldFailover) return lastRes;
+  }
+  return lastRes || { ok: false, error: "无可用 Gemini 通道", attempts };
+}
+
+function applyGeminiSpeedConfig(payload, modelId) {
+  if (!payload || typeof payload !== "object") return payload;
+  const m = String(modelId || "").toLowerCase();
+  const baseGc = (payload.generationConfig && typeof payload.generationConfig === "object")
+    ? { ...payload.generationConfig }
+    : {};
+  if (m.includes("lite")) {
+    // Gemini 3.5 / 3.1 Flash-Lite 与 gemini-flash-lite-latest 均支持 MINIMAL 极速思考，延迟最低
+    baseGc.thinkingConfig = { thinkingLevel: "MINIMAL" };
+  } else if (/^gemini-3/.test(m) || m === "gemini-flash-latest") {
+    // 标准 Gemini 3.x Flash（3.8 / 3.5 / flash-latest 等）统一设 LOW，避免默认 MEDIUM 重思考卡顿
+    baseGc.thinkingConfig = { thinkingLevel: "LOW" };
+  } else {
+    delete baseGc.thinkingConfig;
+  }
+  return { ...payload, generationConfig: baseGc };
+}
+
+function stripGeminiThinkingConfig(payload) {
+  if (!payload || typeof payload !== "object") return payload;
+  const baseGc = (payload.generationConfig && typeof payload.generationConfig === "object")
+    ? { ...payload.generationConfig }
+    : {};
+  delete baseGc.thinkingConfig;
+  return { ...payload, generationConfig: baseGc };
+}
+
+function isThinkingConfigError(httpStatus, errMsg) {
+  if (httpStatus !== 400) return false;
+  const lower = String(errMsg || "").toLowerCase();
+  return lower.includes("thinking") || lower.includes("thinkinglevel") || lower.includes("thinkingbudget");
+}
+
+async function callGeminiGenerateSmart(payload, requestId, onProgress) {
+  const report = typeof onProgress === "function" ? onProgress : () => {};
+  const cfg = await getStorage(["aiKeyPool", "geminiKey", "geminiModel", "geminiDetectedModel", "geminiLiveModels"]);
+  const rawKeys = getPooledKeys(cfg).gemini;
+  if (rawKeys.length === 0) {
+    return { ok: false, error: "Key 池中未配置 Google Gemini Key (AIza...)" };
+  }
+
+  const orderedKeys = orderKeysFromCursor(rawKeys, "gemini");
+  let userModel = (cfg.geminiModel || "auto").trim();
+  let detected  = (cfg.geminiDetectedModel || "").trim();
+  if (isRetiredGeminiModel(userModel)) {
+    userModel = "auto";
+    chrome.storage.local.set({ geminiModel: "auto" });
+  }
+  if (isRetiredGeminiModel(detected)) {
+    detected = "";
+    chrome.storage.local.set({ geminiDetectedModel: "" });
+  }
+  const liveCachedModels = Array.isArray(cfg.geminiLiveModels)
+    ? cfg.geminiLiveModels.filter((m) => typeof m === "string" && m && !isRetiredGeminiModel(m))
+    : [];
+  let lastRes   = null;
+
+  for (let kIdx = 0; kIdx < orderedKeys.length; kIdx++) {
+    const activeKey = orderedKeys[kIdx];
+    const tried = new Set();
+    const candidates = [];
+    let discoveredOnce = false;
+
+    // 若用户未手动锁死模型且当前缓存不是 lite（例如旧版曾缓存 3.8-flash），主动探测并优先切到最新极速 Flash-Lite
+    const needFastLiteUpgrade = (userModel === "auto" && (!detected || !detected.toLowerCase().includes("lite")));
+    if (needFastLiteUpgrade && !discoveredOnce) {
+      discoveredOnce = true;
+      report("正在快速锁定极速 Gemini Flash-Lite 模型...");
+      const fastProbe = await callGeminiWithFailover({ kind: "test", geminiKey: activeKey, requestId }, true);
+      if (fastProbe.cancelled) return fastProbe;
+      if (fastProbe.ok && fastProbe.data) {
+        const live = extractPreferredGeminiFlashModels(fastProbe.data);
+        if (live.length > 0) {
+          detected = live[0];
+          chrome.storage.local.set({
+            geminiDetectedModel: detected,
+            geminiLiveModels: live.slice(0, 12),
+            geminiModelsUpdatedAt: Date.now()
+          });
+          for (const lm of live.slice(0, 3)) candidates.push(lm);
+        }
+      }
+    }
+
+    if (userModel && userModel !== "auto" && !candidates.includes(userModel)) candidates.unshift(userModel);
+    if (detected && !candidates.includes(detected)) candidates.push(detected);
+    for (const lm of liveCachedModels) {
+      if (!candidates.includes(lm)) candidates.push(lm);
+    }
+    for (const m of GEMINI_FALLBACK_FLASH_MODELS) {
+      if (!candidates.includes(m)) candidates.push(m);
+    }
+
+    let shouldRotateKey = false;
+    const hasBackupKey = (kIdx < orderedKeys.length - 1);
+    const maxModelsPerKey = hasBackupKey ? 2 : 3;
+
+    for (let i = 0; i < candidates.length && tried.size < maxModelsPerKey; i++) {
+      const modelId = candidates[i];
+      if (!modelId || tried.has(modelId)) continue;
+      tried.add(modelId);
+
+      report(`正在调用 Gemini (${modelId})...`);
+      const speedPayload = applyGeminiSpeedConfig(payload, modelId);
+
+      let res = await callGeminiWithFailover({
+        kind: "generate",
+        geminiKey: activeKey,
+        model: modelId,
+        payload: speedPayload,
+        requestId,
+        fastFail429: true
+      }, true);
+
+      if (res.cancelled) return res;
+
+      // 若个别模型不支持 thinkingConfig 参数，自动剥离后立即重试该模型一次
+      if (!res.ok && isThinkingConfigError(res.httpStatus, res.rawErr || res.error)) {
+        res = await callGeminiWithFailover({
+          kind: "generate",
+          geminiKey: activeKey,
+          model: modelId,
+          payload: stripGeminiThinkingConfig(payload),
+          requestId,
+          fastFail429: true
+        }, true);
+        if (res.cancelled) return res;
+      }
+
+      if (res.ok) {
+        markKeyHealthy(rawKeys, "gemini", activeKey);
+        if (modelId !== detected) {
+          chrome.storage.local.set({ geminiDetectedModel: modelId });
+        }
+        return { ...res, modelUsed: modelId };
+      }
+      lastRes = { ...res, modelUsed: modelId };
+
+      // 模型名 404/过期：主动探测一次当前 Key 真实可用 Flash 模型并立刻切过去
+      if (isGeminiModelNotFoundError(res.httpStatus, res.rawErr || res.error)) {
+        if (!discoveredOnce) {
+          discoveredOnce = true;
+          report("模型不可用，正在探测替代 Flash 模型...");
+          const probe = await callGeminiWithFailover({ kind: "test", geminiKey: activeKey, requestId }, true);
+          if (probe.ok && probe.data) {
+            const liveModels = extractPreferredGeminiFlashModels(probe.data).slice(0, 3).filter((lm) => !tried.has(lm));
+            if (liveModels.length > 0) {
+              candidates.splice(i + 1, 0, ...liveModels);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 某档 Flash 遭遇 429 限流或免费层排队超时(httpStatus===0/503)：顺延尝试下一档（如更轻快的 flash-lite）
+      if (res.httpStatus === 429 || res.httpStatus === 503 || res.httpStatus === 0) {
+        shouldRotateKey = true;
+        report(`${modelId} 繁忙/超时，自动切换备用档位...`);
+        continue;
+      }
+
+      // 鉴权失败/Key 无效：直接切换池内下一个 Gemini Key
+      if (res.httpStatus === 401 || res.httpStatus === 400 || res.httpStatus === 403) {
+        shouldRotateKey = true;
+        break;
+      }
+
+      break;
+    }
+
+    if (!shouldRotateKey) break;
+  }
+
+  return lastRes || { ok: false, error: "Gemini 请求失败" };
+}
+
+function extractGeminiResponseText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return "";
+  // 跳过 Gemini 2.5+/3.x 思考模型可能返回的 thought 内部推理片段
+  const normalParts = parts.filter((p) => p && typeof p.text === "string" && !p.thought);
+  const chosen = normalParts.length > 0 ? normalParts : parts.filter((p) => p && typeof p.text === "string");
+  return chosen.map((p) => p.text).join("\n").trim();
+}
+
+function parseGeminiJsonPayload(rawText) {
+  const cleaned = (rawText || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return null;
+  try {
+    return JSON.parse(cleaned);
+  } catch (e) {
+    const arrStart = cleaned.indexOf("[");
+    const arrEnd   = cleaned.lastIndexOf("]");
+    if (arrStart !== -1 && arrEnd > arrStart) {
+      try { return JSON.parse(cleaned.slice(arrStart, arrEnd + 1)); } catch (e1) {}
+    }
+    const objStart = cleaned.indexOf("{");
+    const objEnd   = cleaned.lastIndexOf("}");
+    if (objStart !== -1 && objEnd > objStart) {
+      try { return JSON.parse(cleaned.slice(objStart, objEnd + 1)); } catch (e2) {}
+    }
+    return null;
+  }
+}
+
+function unescapeLooseJsonStr(s) {
+  if (typeof s !== "string") return "";
+  try {
+    return JSON.parse('"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"');
+  } catch (e) {
+    return s.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+  }
+}
+
+function normalizeGeminiSpeechJson(parsed, rawText) {
+  const pickStr = (obj, keys) => {
+    for (const k of keys) {
+      if (obj && typeof obj[k] === "string" && obj[k].trim()) return obj[k].trim();
+    }
+    return "";
+  };
+
+  // 1. 若模型偶发把 JSON 对象套在数组 [...] 里（单段或分段数组），统一自动拆包/合并
+  if (Array.isArray(parsed)) {
+    const items = parsed.filter((x) => x && typeof x === "object" && !Array.isArray(x));
+    if (items.length === 0) return null;
+    if (items.length === 1) {
+      return normalizeGeminiSpeechJson(items[0], rawText);
+    }
+    const transcripts = [];
+    const translations = [];
+    let language = "";
+    let anySpeech = false;
+    let allExplicitNoSpeech = true;
+    for (const it of items) {
+      const t = pickStr(it, ["transcript", "text", "original", "original_text", "source"]);
+      const z = pickStr(it, ["zh_translation", "zh", "translation", "chinese", "cn"]);
+      const l = pickStr(it, ["language", "lang"]);
+      if (t) transcripts.push(t);
+      if (z) translations.push(z);
+      if (!language && l) language = l;
+      if (it.has_speech !== false) allExplicitNoSpeech = false;
+      if (it.has_speech === true || t || z) anySpeech = true;
+    }
+    return {
+      has_speech: anySpeech ? true : !allExplicitNoSpeech,
+      language,
+      transcript: transcripts.join("\n").trim(),
+      zh_translation: translations.join("\n").trim()
+    };
+  }
+
+  // 2. 标准对象或嵌套包装（{ result: {...} } / { data: {...} }）
+  if (parsed && typeof parsed === "object") {
+    const inner = (parsed.result && typeof parsed.result === "object")
+      ? parsed.result
+      : ((parsed.data && typeof parsed.data === "object") ? parsed.data : parsed);
+    if (Array.isArray(inner)) return normalizeGeminiSpeechJson(inner, rawText);
+    return {
+      has_speech: inner.has_speech,
+      language: pickStr(inner, ["language", "lang"]),
+      transcript: pickStr(inner, ["transcript", "text", "original", "original_text", "source"]),
+      zh_translation: pickStr(inner, ["zh_translation", "zh", "translation", "chinese", "cn"])
+    };
+  }
+
+  // 3. 极端兜底：若 JSON 被截断或含非法转义导致 JSON.parse 失败，正则抢救字段，绝不把原始 JSON 暴露给用户
+  if (typeof rawText === "string" && /"transcript"\s*:/.test(rawText)) {
+    const trM = rawText.match(/"transcript"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    const zhM = rawText.match(/"zh_translation"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    const lgM = rawText.match(/"language"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    const hsM = rawText.match(/"has_speech"\s*:\s*(true|false)/i);
+    const transcript = trM ? unescapeLooseJsonStr(trM[1]) : "";
+    const zh = zhM ? unescapeLooseJsonStr(zhM[1]) : "";
+    const language = lgM ? unescapeLooseJsonStr(lgM[1]) : "";
+    if (transcript || zh || (hsM && hsM[1].toLowerCase() === "false")) {
+      return {
+        has_speech: hsM ? hsM[1].toLowerCase() !== "false" : true,
+        language,
+        transcript,
+        zh_translation: zh
+      };
+    }
+  }
+  return null;
+}
+
+async function transcribeAudioWithGemini(audioBase64, mimeType, includeTranslation, requestId, onProgress) {
+  const cleanB64 = (audioBase64 || "").split("base64,").pop().trim();
+  if (!cleanB64) return { success: false, error: "音频数据为空" };
+  const approxBytes = Math.floor(cleanB64.length * 0.75);
+  if (approxBytes > 19.5 * 1024 * 1024) {
+    return { success: false, error: "单段音频超过 Gemini 20MB 内联上限" };
+  }
+
+  const rawMime = (mimeType || "audio/webm").split(";")[0].trim().toLowerCase();
+  const allowedMimes = ["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav", "audio/aac", "audio/flac"];
+  const safeMime = allowedMimes.includes(rawMime) ? rawMime : "audio/webm";
+
+  const promptText = includeTranslation
+    ? [
+        "你是精通全球 100+ 语种（包括马达加斯加语 Malagasy、斯瓦希里语、非洲/东南亚/欧洲等所有大小语种）的专业语音听写与翻译专家。",
+        "请仔细从头到尾听取这段完整音频并严格遵守以下要求：",
+        "1. 准确判断说话人的真实语种（绝不要把马达加斯加语误判为斯瓦希里语，也不要因带背景音乐就漏听人声）。",
+        "2. 将音频中全部人声台词按原语种规范拼写完整听写到 transcript 字段，严禁遗漏句子或中途截断。",
+        "3. 将全部台词逐句、完整、流畅地翻译为自然简体中文写入 zh_translation 字段，严禁只翻一半或省略句子。",
+        "4. 若整段音频完全没有清晰人声（纯静音或纯无人声背景音乐），请设 has_speech 为 false 并将 transcript 和 zh_translation 留空，绝不胡编台词。",
+        '5. 仅输出单个合法 JSON 对象（严禁包裹在数组 [] 中，不要 Markdown 代码块），格式严格为：{"has_speech": true, "language": "语种名称", "transcript": "完整原文", "zh_translation": "完整中文翻译"}'
+      ].join("\n")
+    : [
+        "你是精通全球 100+ 语种（包括马达加斯加语 Malagasy 等小语种）的专业语音听写专家。",
+        "请仔细从头到尾听取这段完整音频：",
+        "1. 准确识别说话人的真实语种并按原语种规范拼写完整听写全部人声到 transcript 字段，严禁漏句。",
+        "2. 若整段音频完全没有清晰人声（纯静音或纯音乐），请设 has_speech 为 false 并将 transcript 留空，绝不胡编。",
+        '3. 仅输出单个合法 JSON 对象（严禁包裹在数组 [] 中，不要 Markdown 代码块），格式严格为：{"has_speech": true, "language": "语种名称", "transcript": "完整原文"}'
+      ].join("\n");
+
+  const payload = {
+    contents: [
+      {
+        role: "user",
+        parts: [
+          { inlineData: { mimeType: safeMime, data: cleanB64 } },
+          { text: promptText }
+        ]
+      }
+    ],
+    generationConfig: {
+      temperature: 0.1,
+      maxOutputTokens: 8192,
+      responseMimeType: "application/json"
+    }
+  };
+
+  const res = await aiQueue(() => callGeminiGenerateSmart(payload, requestId, onProgress), requestId);
+  if (res.cancelled) return { success: false, cancelled: true, error: "语音转写已取消" };
+  if (!res.ok) {
+    return { success: false, error: res.error || "Gemini 语音识别失败", attempts: res.attempts || [] };
+  }
+
+  const rawText = extractGeminiResponseText(res.data);
+  if (!rawText) {
+    return { success: false, error: "Gemini 未返回识别内容（可能音频无清晰人声或被安全策略过滤）" };
+  }
+
+  const parsed = normalizeGeminiSpeechJson(parseGeminiJsonPayload(rawText), rawText);
+  if (parsed && typeof parsed === "object") {
+    const transcript = typeof parsed.transcript === "string" ? parsed.transcript.trim() : "";
+    const zh         = typeof parsed.zh_translation === "string" ? parsed.zh_translation.trim() : "";
+    const language   = typeof parsed.language === "string" ? parsed.language.trim() : "";
+    if (parsed.has_speech === false && !transcript) {
+      return {
+        success: false,
+        isSilence: true,
+        error: "未检测到清晰人声（音频可能静音或仅含背景音乐）。请确认视频已取消静音 🔊 后重试"
+      };
+    }
+    if (transcript || zh) {
+      return {
+        success: true,
+        text: transcript || zh,
+        zh: includeTranslation ? zh : "",
+        language,
+        routeUsed: res.routeLabel || "Gemini",
+        modelUsed: res.modelUsed || "gemini-flash",
+        providerUsed: "gemini"
+      };
+    }
+  }
+
+  // 兜底：若模型偶发直接返回纯文本而非 JSON
+  return {
+    success: true,
+    text: rawText,
+    zh: "",
+    language: "",
+    routeUsed: res.routeLabel || "Gemini",
+    modelUsed: res.modelUsed || "gemini-flash",
+    providerUsed: "gemini"
+  };
+}
+
+async function translateSingleChunkWithGemini(chunk, requestId, onProgress) {
+  const payload = {
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            text: "你是精通全球大小语种的专业翻译。请将下面全部文本完整、准确、流畅地翻译为自然简体中文，严禁省略或遗漏任何句子。只输出中文翻译结果，不要解释、不要加前缀：\n\n" + chunk
+          }
+        ]
+      }
+    ],
+    generationConfig: {
+      temperature: 0.15,
+      maxOutputTokens: 8192
+    }
+  };
+
+  const res = await aiQueue(() => callGeminiGenerateSmart(payload, requestId, onProgress), requestId);
+  if (res.cancelled) return { cancelled: true };
+  if (res.ok) {
+    const zh = extractGeminiResponseText(res.data);
+    if (zh) return { ok: true, zh, routeLabel: `${res.routeLabel} · ${res.modelUsed}` };
+  }
+  return { ok: false, error: res.error || "Gemini 翻译失败" };
+}
+
+async function ocrImageWithGemini(imageBase64, requestId, onProgress) {
+  const mimeMatch = (imageBase64 || "").match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,/i);
+  let safeMime = mimeMatch ? mimeMatch[1].toLowerCase() : "image/jpeg";
+  if (safeMime === "image/jpg") safeMime = "image/jpeg";
+  const cleanB64  = (imageBase64 || "").split("base64,").pop().trim();
+  if (!cleanB64) return { success: false, error: "截图数据为空" };
+  const approxBytes = Math.floor(cleanB64.length * 0.75);
+  if (approxBytes > 12 * 1024 * 1024) {
+    return { success: false, error: "截图体积超过 12MB 识图上限" };
+  }
+
+  const payload = {
+    contents: [
+      {
+        role: "user",
+        parts: [
+          { inlineData: { mimeType: safeMime, data: cleanB64 } },
+          {
+            text: "请精准提取这张截图中所有清晰可见的字幕、标题和正文文字，按阅读顺序保留自然换行。仅输出提取到的原始文字本身，不要翻译、不要解释、不要加任何前缀或说明；如果图片中没有任何可读文字，请仅输出 [EMPTY]。"
+          }
+        ]
+      }
+    ],
+    generationConfig: {
+      temperature: 0.05,
+      maxOutputTokens: 4096
+    }
+  };
+
+  const res = await aiQueue(() => callGeminiGenerateSmart(payload, requestId, onProgress), requestId);
+  if (res.cancelled) return { success: false, cancelled: true };
+  if (!res.ok) return { success: false, error: res.error || "Gemini 识图失败" };
+
+  const rawText = extractGeminiResponseText(res.data);
+  if (!rawText || /^\[?EMPTY\]?$/i.test(rawText.trim())) {
+    return {
+      success: true,
+      text: "",
+      empty: true,
+      ocrEngine: "Gemini 视觉识图",
+      routeUsed: `${res.routeLabel} · ${res.modelUsed}`
+    };
+  }
+  return {
+    success: true,
+    text: rawText.trim(),
+    empty: false,
+    ocrEngine: "Gemini 视觉识图",
+    routeUsed: `${res.routeLabel} · ${res.modelUsed}`
+  };
+}
+
+// ============================================================
+//  NVIDIA NIM 引擎（OpenAI 兼容大模型翻译，支持直连 + GAS 后端容灾）
+// ============================================================
+
+function formatFriendlyNvidiaError(httpStatus, errMessage, rawText, routeLabel) {
+  const raw = errMessage || rawText || ("HTTP " + httpStatus);
+  const lower = raw.toLowerCase();
+  if (httpStatus === 401 || httpStatus === 403 || lower.includes("unauthorized") || lower.includes("invalid api key")) {
+    return `【${routeLabel}】NVIDIA Key 鉴权失败 (${httpStatus})：请检查「🔍 OCR/AI」中填写的 nvapi-... Key 是否正确或有效`;
+  }
+  if (httpStatus === 429 || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return "NVIDIA NIM 触发频率/配额限制 (429)，请稍候重试或自动切换备选翻译引擎";
+  }
+  if (httpStatus === 404) {
+    return `【${routeLabel}】所选 NVIDIA 模型暂不可用 (404)，请在下拉列表中换一个模型重试`;
+  }
+  return `【${routeLabel}】${raw.substring(0, 260)}`;
+}
+
+async function executeNvidiaDirectRoute({ nvidiaKey, kind, payload, requestId }) {
+  const routeLabel = "直连 NVIDIA NIM";
+  const url = kind === "test"
+    ? `${DEFAULT_NVIDIA_BASE}/models`
+    : `${DEFAULT_NVIDIA_BASE}/chat/completions`;
+
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (isCancelled(requestId)) {
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+    }
+    try {
+      const fetchOpts = kind === "test"
+        ? {
+            method: "GET",
+            headers: { "Authorization": "Bearer " + nvidiaKey, "Accept": "application/json" }
+          }
+        : {
+            method: "POST",
+            headers: {
+              "Authorization": "Bearer " + nvidiaKey,
+              "Content-Type": "application/json",
+              "Accept": "application/json"
+            },
+            body: JSON.stringify(payload)
+          };
+      const resp = await managedFetch(url, fetchOpts, requestId, kind === "test" ? 20000 : 60000);
+      const rawText = await resp.text();
+      let parsed = null;
+      try { parsed = JSON.parse(rawText); } catch (e) {}
+
+      if (resp.status === 429 && attempt < maxAttempts - 1) {
+        await sleep(2000 * (attempt + 1), requestId);
+        continue;
+      }
+      if (resp.ok && parsed) {
+        return { ok: true, httpStatus: resp.status, data: parsed, routeLabel };
+      }
+      const apiErrMsg = parsed?.error?.message || parsed?.detail || parsed?.message || "";
+      return {
+        ok: false,
+        httpStatus: resp.status,
+        data: parsed,
+        error: formatFriendlyNvidiaError(resp.status, apiErrMsg, rawText, routeLabel),
+        routeLabel,
+        shouldFailover: isVpnOrNetworkBlockError(resp.status, apiErrMsg, rawText)
+      };
+    } catch (err) {
+      if (err && err.isCancelled) {
+        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      }
+      return {
+        ok: false,
+        httpStatus: 0,
+        error: `【${routeLabel}】网络请求失败：${err?.message || String(err)}`,
+        routeLabel,
+        shouldFailover: true
+      };
+    }
+  }
+}
+
+async function executeNvidiaGasRoute({ gasUrl, nvidiaKey, kind, payload, requestId }) {
+  const routeLabel = "GAS 后端中转 (NVIDIA)";
+  let validatedGasUrl;
+  try {
+    validatedGasUrl = validateGasUrl(gasUrl);
+  } catch (e) {
+    return { ok: false, httpStatus: 0, error: e.message, routeLabel, shouldFailover: false };
+  }
+  const bodyObj = kind === "test"
+    ? { action: "nvidiaTest", nvidiaKey }
+    : { action: "nvidiaChat", nvidiaKey, payload };
+
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (isCancelled(requestId)) {
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+    }
+    try {
+      const resp = await managedFetch(validatedGasUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj)
+      }, requestId, 60000);
+      const rawText = await resp.text();
+      let gasJson = null;
+      try { gasJson = JSON.parse(rawText); } catch (e) {}
+      if (!gasJson) {
+        return { ok: false, httpStatus: resp.status, error: "【GAS 后端中转】返回异常内容，请确认已更新 v2.4 apps_script.gs", routeLabel, shouldFailover: false };
+      }
+      if (gasJson.status === "error" && typeof gasJson.message === "string" &&
+          (gasJson.message.includes("不支持的操作类型") || gasJson.message.includes("网盘根文件夹 ID"))) {
+        return { ok: false, httpStatus: 400, error: "【GAS 后端中转】检测到您部署的 GAS 仍是旧版，请更新部署 v2.4 版 apps_script.gs 后再试", routeLabel, shouldFailover: false };
+      }
+      const upstreamCode = gasJson.httpCode || (gasJson.ok ? 200 : 500);
+      if (upstreamCode === 429 && attempt < maxAttempts - 1) {
+        await sleep(2000 * (attempt + 1), requestId);
+        continue;
+      }
+      if (gasJson.ok && gasJson.data) {
+        return { ok: true, httpStatus: upstreamCode, data: gasJson.data, routeLabel };
+      }
+      const apiErrMsg = gasJson.data?.error?.message || gasJson.data?.detail || gasJson.message || gasJson.raw || "";
+      return {
+        ok: false,
+        httpStatus: upstreamCode,
+        data: gasJson.data,
+        error: formatFriendlyNvidiaError(upstreamCode, apiErrMsg, gasJson.raw || "", routeLabel),
+        routeLabel,
+        shouldFailover: false
+      };
+    } catch (err) {
+      if (err && err.isCancelled) {
+        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      }
+      return { ok: false, httpStatus: 0, error: `【${routeLabel}】连接 GAS 失败：${err?.message || String(err)}`, routeLabel, shouldFailover: false };
+    }
+  }
+}
+
+async function callNvidiaWithFailover(params, allowOverride) {
+  const cfg = await getStorage(["nvidiaKey", "nvidiaRouteMode", "gasUrl"]);
+  const useOverride = Boolean(allowOverride);
+  const nvidiaKey = ((useOverride && params.nvidiaKey != null ? params.nvidiaKey : cfg.nvidiaKey) || "").trim();
+  const mode      = ((useOverride && params.nvidiaRouteMode ? params.nvidiaRouteMode : cfg.nvidiaRouteMode) || "auto").trim();
+  const rawGasUrl = ((useOverride && params.gasUrl != null ? params.gasUrl : cfg.gasUrl) || "").trim();
+
+  if (!nvidiaKey) {
+    return { ok: false, error: "未配置 NVIDIA NIM Key，请在插件「🔍 OCR/AI」填写", attempts: [] };
+  }
+  let gasUrl = "";
+  if (rawGasUrl) {
+    try { gasUrl = validateGasUrl(rawGasUrl); } catch (e) {
+      if (mode === "gas") return { ok: false, error: e.message, attempts: [] };
+    }
+  }
+
+  const routes = [];
+  if (mode === "direct") {
+    routes.push({ type: "direct", label: "直连 NVIDIA NIM" });
+  } else if (mode === "gas") {
+    if (!gasUrl) return { ok: false, error: "已选仅 GAS 后端中转，但尚未填写有效的 GAS 部署链接", attempts: [] };
+    routes.push({ type: "gas", label: "GAS 后端中转 (NVIDIA)" });
+  } else {
+    routes.push({ type: "direct", label: "直连 NVIDIA NIM" });
+    if (gasUrl) routes.push({ type: "gas", label: "GAS 后端中转 (NVIDIA)" });
+  }
+
+  const attempts = [];
+  let lastRes = null;
+  for (const r of routes) {
+    if (isCancelled(params.requestId)) return { ok: false, cancelled: true, error: "请求已取消", attempts };
+    const startMs = Date.now();
+    const res = r.type === "gas"
+      ? await executeNvidiaGasRoute({ gasUrl, nvidiaKey, kind: params.kind, payload: params.payload, requestId: params.requestId })
+      : await executeNvidiaDirectRoute({ nvidiaKey, kind: params.kind, payload: params.payload, requestId: params.requestId });
+    const latencyMs = Date.now() - startMs;
+    attempts.push({ route: r.label, ok: Boolean(res.ok), httpStatus: res.httpStatus || 0, latencyMs, error: res.ok ? "" : (res.error || "") });
+    lastRes = { ...res, latencyMs, attempts };
+    if (res.ok || res.cancelled || !res.shouldFailover) return lastRes;
+  }
+  return lastRes || { ok: false, error: "无可用 NVIDIA 通道", attempts };
+}
+
+function stripReasoningThinkTags(text) {
+  return (text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+async function translateSingleChunkWithNvidia(chunk, requestId, depth) {
+  const cfg = await getStorage(["aiKeyPool", "nvidiaKey", "nvidiaModel"]);
+  const rawKeys = getPooledKeys(cfg).nvidia;
+  if (rawKeys.length === 0) return { ok: false, error: "未配置 NVIDIA Key" };
+
+  const orderedKeys = orderKeysFromCursor(rawKeys, "nvidia");
+  const model = (cfg.nvidiaModel || DEFAULT_NVIDIA_MODEL).trim() || DEFAULT_NVIDIA_MODEL;
+  let lastErr = "NVIDIA 翻译失败";
+
+  for (const activeKey of orderedKeys) {
+    const res = await aiQueue(() => callNvidiaWithFailover({
+      kind: "chat",
+      nvidiaKey: activeKey,
+      requestId,
+      payload: {
+        model,
+        messages: [
+          {
+            role: "system",
+            content: "你是精通全球大小语种的专业翻译。将用户发送的全部文字完整、流畅地翻译为自然简体中文，严禁省略或遗漏任何句子。只输出中文翻译结果，不要解释、不要前缀。"
+          },
+          { role: "user", content: chunk }
+        ],
+        temperature: 0.2,
+        max_tokens: 4096
+      }
+    }, true), requestId);
+
+    if (res.cancelled) return { cancelled: true };
+    if (res.ok) {
+      markKeyHealthy(rawKeys, "nvidia", activeKey);
+      const choice = res.data?.choices?.[0];
+      const content = stripReasoningThinkTags(choice?.message?.content || "");
+      const finishReason = choice?.finish_reason;
+      if (finishReason === "length" && chunk.length > 400 && depth < 2) {
+        const mid = Math.floor(chunk.length / 2);
+        let splitAt = chunk.indexOf("\n", mid);
+        if (splitAt === -1 || splitAt > mid + 250) splitAt = chunk.indexOf(" ", mid);
+        if (splitAt === -1 || splitAt > mid + 250) splitAt = mid;
+        const r1 = await translateSingleChunkWithNvidia(chunk.slice(0, splitAt).trim(), requestId, depth + 1);
+        if (r1.cancelled) return r1;
+        const r2 = await translateSingleChunkWithNvidia(chunk.slice(splitAt).trim(), requestId, depth + 1);
+        if (r2.cancelled) return r2;
+        if (r1.ok && r2.ok) {
+          return { ok: true, zh: (r1.zh + "\n" + r2.zh).trim(), routeLabel: r2.routeLabel || r1.routeLabel };
+        }
+      }
+      if (content) return { ok: true, zh: content, routeLabel: `${res.routeLabel} · ${model}` };
+    }
+    lastErr = res.error || lastErr;
+    if (![429, 401, 403].includes(res.httpStatus)) break;
+  }
+  return { ok: false, error: lastErr };
+}
+
+// 防小模型严重吞字检测（例如 415 字原文被 8B 模型吞成 21 字）
+function isSuspiciouslyTruncatedTranslation(sourceText, translatedText) {
+  const src = (sourceText || "").replace(/\s+/g, " ").trim();
+  const zh  = (translatedText || "").replace(/\s+/g, "").trim();
+  if (!zh) return true;
+  if (src.length >= 100 && zh.length < Math.max(18, Math.floor(src.length * 0.11))) {
+    return true;
+  }
+  return false;
+}
+
 // ── 长文本语义分块（防 Groq max_tokens 截断和单块过长）─────────
 function cleanOcrLineBreaks(rawText) {
   return (rawText || "")
@@ -850,71 +1939,121 @@ async function googleTranslateText(text, requestId) {
   return zh ? { success: true, zh, routeUsed: "Google 免费翻译" } : { success: false };
 }
 
-// ── Groq AI 单块翻译（含 finish_reason 截断自动拆分补齐）──────────
-async function groqTranslateSingleChunk(chunk, requestId, depth) {
-  const res = await groqQueue(() => callGroqWithFailover({
-    kind: "chat",
-    requestId,
-    payload: {
-      model: "llama-3.1-8b-instant",
-      messages: [
-        {
-          role: "system",
-          content: "你是专业翻译。将用户发送的文字完整、流畅地翻译为自然中文，禁止遗漏或省略任何句子。只输出中文翻译结果，不要解释、不要前缀。"
-        },
-        { role: "user", content: chunk }
-      ],
-      temperature: 0.2,
-      max_tokens: 4096
-    }
-  }, false), requestId);
+// ── Groq AI 单块翻译（支持多 Key 池自动轮询 + 优先 70B 大模型防吞字，429 降级 8B）──
+async function groqTranslateSingleChunk(chunk, requestId, depth, modelOverride) {
+  const cfg = await getStorage(["aiKeyPool", "groqKey"]);
+  const rawKeys = getPooledKeys(cfg).groq;
+  if (rawKeys.length === 0) return { ok: false, error: "未配置 Groq Key" };
 
-  if (res.cancelled) return { cancelled: true };
+  const orderedKeys = orderKeysFromCursor(rawKeys, "groq");
+  const targetModel = modelOverride || "llama-3.3-70b-versatile";
+  let lastErr = "Groq 翻译失败";
 
-  if (res.ok) {
-    const choice = res.data?.choices?.[0];
-    const content = choice?.message?.content?.trim();
-    const finishReason = choice?.finish_reason;
+  for (const activeKey of orderedKeys) {
+    const res = await groqQueue(() => callGroqWithFailover({
+      kind: "chat",
+      groqKey: activeKey,
+      requestId,
+      payload: {
+        model: targetModel,
+        messages: [
+          {
+            role: "system",
+            content: "你是精通全球大小语种的专业翻译。将用户发送的全部文字完整、流畅地翻译为自然简体中文，严禁遗漏或省略任何句子。只输出中文翻译结果，不要解释、不要前缀。"
+          },
+          { role: "user", content: chunk }
+        ],
+        temperature: 0.2,
+        max_tokens: 4096
+      }
+    }, true), requestId);
 
-    if (finishReason === "length" && chunk.length > 400 && depth < 2) {
-      const mid = Math.floor(chunk.length / 2);
-      let splitAt = chunk.indexOf("\n", mid);
-      if (splitAt === -1 || splitAt > mid + 250) splitAt = chunk.indexOf(" ", mid);
-      if (splitAt === -1 || splitAt > mid + 250) splitAt = mid;
-      const firstHalf = chunk.slice(0, splitAt).trim();
-      const secondHalf = chunk.slice(splitAt).trim();
-      const r1 = await groqTranslateSingleChunk(firstHalf, requestId, depth + 1);
-      if (r1.cancelled) return r1;
-      const r2 = await groqTranslateSingleChunk(secondHalf, requestId, depth + 1);
-      if (r2.cancelled) return r2;
-      if (r1.ok && r2.ok) {
-        return { ok: true, zh: (r1.zh + "\n" + r2.zh).trim(), routeLabel: r2.routeLabel || r1.routeLabel };
+    if (res.cancelled) return { cancelled: true };
+
+    if (res.ok) {
+      markKeyHealthy(rawKeys, "groq", activeKey);
+      const choice = res.data?.choices?.[0];
+      const content = stripReasoningThinkTags(choice?.message?.content || "");
+      const finishReason = choice?.finish_reason;
+
+      if (finishReason === "length" && chunk.length > 400 && depth < 2) {
+        const mid = Math.floor(chunk.length / 2);
+        let splitAt = chunk.indexOf("\n", mid);
+        if (splitAt === -1 || splitAt > mid + 250) splitAt = chunk.indexOf(" ", mid);
+        if (splitAt === -1 || splitAt > mid + 250) splitAt = mid;
+        const firstHalf = chunk.slice(0, splitAt).trim();
+        const secondHalf = chunk.slice(splitAt).trim();
+        const r1 = await groqTranslateSingleChunk(firstHalf, requestId, depth + 1, targetModel);
+        if (r1.cancelled) return r1;
+        const r2 = await groqTranslateSingleChunk(secondHalf, requestId, depth + 1, targetModel);
+        if (r2.cancelled) return r2;
+        if (r1.ok && r2.ok) {
+          return { ok: true, zh: (r1.zh + "\n" + r2.zh).trim(), routeLabel: r2.routeLabel || r1.routeLabel };
+        }
+      }
+
+      if (content) {
+        return { ok: true, zh: content, routeLabel: `${res.routeLabel} · ${targetModel}` };
       }
     }
-
-    if (content) {
-      return { ok: true, zh: content, routeLabel: res.routeLabel };
+    lastErr = res.error || lastErr;
+    if (res.httpStatus === 429 || res.httpStatus === 401) {
+      continue; // 切池内下一个 Groq Key
     }
+    break;
   }
 
-  return { ok: false, error: res.error || "Groq 翻译失败" };
+  if (targetModel === "llama-3.3-70b-versatile") {
+    return await groqTranslateSingleChunk(chunk, requestId, depth, "llama-3.1-8b-instant");
+  }
+  return { ok: false, error: lastErr };
 }
 
-// ── 完整翻译编排（长文本自动分块 + 自动降级 Google 翻译）──────────
+// ── 完整多引擎翻译编排（智能 Key 池：Gemini → NVIDIA → Groq → Google 免费翻译）──
 async function handleTranslateText(request) {
   const rawText = (typeof request.text === "string" ? request.text : "").trim();
   const requestId = typeof request.requestId === "string" ? request.requestId : "";
   if (!rawText) return { success: false };
 
-  const cfg = await getStorage(["groqKey"]);
-  const groqKey = (cfg.groqKey || "").trim();
-  const text = request.preserveParagraphs ? rawText : cleanOcrLineBreaks(rawText);
+  const cfg = await getStorage(["translateProvider", "aiKeyPool", "geminiKey", "nvidiaKey", "groqKey"]);
+  const pools     = getPooledKeys(cfg);
+  const pref      = (cfg.translateProvider || "auto").trim();
+  const hasGemini = pools.gemini.length > 0;
+  const hasNvidia = pools.nvidia.length > 0;
+  const hasGroq   = pools.groq.length > 0;
+  const text      = request.preserveParagraphs ? rawText : cleanOcrLineBreaks(rawText);
 
-  if (!groqKey) {
+  if (pref === "google") {
     return await googleTranslateText(text, requestId);
   }
 
-  const chunks = splitTextSmart(text, 1200);
+  // 根据用户偏好构建可用引擎降级序列（末尾始终兜底 Google 免费翻译）
+  const providers = [];
+  const pushIf = (name, cond) => { if (cond && !providers.includes(name)) providers.push(name); };
+
+  if (pref === "gemini") {
+    pushIf("gemini", hasGemini);
+    pushIf("nvidia", hasNvidia);
+    pushIf("groq", hasGroq);
+  } else if (pref === "nvidia") {
+    pushIf("nvidia", hasNvidia);
+    pushIf("gemini", hasGemini);
+    pushIf("groq", hasGroq);
+  } else if (pref === "groq") {
+    pushIf("groq", hasGroq);
+    pushIf("gemini", hasGemini);
+    pushIf("nvidia", hasNvidia);
+  } else {
+    pushIf("gemini", hasGemini);
+    pushIf("nvidia", hasNvidia);
+    pushIf("groq", hasGroq);
+  }
+
+  if (providers.length === 0) {
+    return await googleTranslateText(text, requestId);
+  }
+
+  const chunks = splitTextSmart(text, 1600);
   const translatedParts = [];
   let routeUsed = "";
   let usedGoogleFallback = false;
@@ -922,12 +2061,23 @@ async function handleTranslateText(request) {
   for (const chunk of chunks) {
     if (isCancelled(requestId)) return { success: false, cancelled: true };
 
-    const gRes = await groqTranslateSingleChunk(chunk, requestId, 0);
-    if (gRes.cancelled) return { success: false, cancelled: true };
+    let chunkTranslated = "";
+    for (const provider of providers) {
+      let pRes;
+      if (provider === "gemini")      pRes = await translateSingleChunkWithGemini(chunk, requestId);
+      else if (provider === "nvidia") pRes = await translateSingleChunkWithNvidia(chunk, requestId, 0);
+      else                            pRes = await groqTranslateSingleChunk(chunk, requestId, 0);
 
-    if (gRes.ok && gRes.zh) {
-      translatedParts.push(gRes.zh);
-      if (!routeUsed && gRes.routeLabel) routeUsed = gRes.routeLabel;
+      if (pRes && pRes.cancelled) return { success: false, cancelled: true };
+      if (pRes && pRes.ok && pRes.zh && !isSuspiciouslyTruncatedTranslation(chunk, pRes.zh)) {
+        chunkTranslated = pRes.zh;
+        if (!routeUsed && pRes.routeLabel) routeUsed = pRes.routeLabel;
+        break;
+      }
+    }
+
+    if (chunkTranslated) {
+      translatedParts.push(chunkTranslated);
     } else {
       const fb = await googleTranslateText(chunk, requestId);
       if (fb.cancelled) return { success: false, cancelled: true };
@@ -946,13 +2096,13 @@ async function handleTranslateText(request) {
   return {
     success: true,
     zh,
-    routeUsed: routeUsed || (usedGoogleFallback ? "Google 免费翻译（降级）" : "Groq"),
+    routeUsed: routeUsed || (usedGoogleFallback ? "Google 免费翻译（降级）" : "AI 翻译"),
     chunksCount: chunks.length,
     usedFallback: usedGoogleFallback
   };
 }
 
-// ── OCR.Space 请求（有专属 Key 优先 Engine 2，留空自动使用公共测试 Key helloworld）──
+// ── OCR 文字识别（默认 OCR.Space 主流程，不可用时自动用 Google Gemini 池视觉兜底）──
 async function handleRecognizeText(request) {
   const imageBase64 = typeof request.imageBase64 === "string" ? request.imageBase64 : "";
   const requestId   = typeof request.requestId === "string" ? request.requestId : "";
@@ -960,9 +2110,24 @@ async function handleRecognizeText(request) {
     return { success: false, error: "截图数据为空" };
   }
 
-  const cfg = await getStorage(["visionKey"]);
-  const key = (cfg.visionKey && cfg.visionKey.trim()) ? cfg.visionKey.trim() : "helloworld";
-  const minInterval = (key === "helloworld") ? 1800 : 1200;
+  const cfg = await getStorage([
+    "aiKeyPool", "visionKey", "geminiKey", "optGeminiOcrFallback",
+    "ocrUsed", "ocrMonth", "ocrLimit"
+  ]);
+  const pools = getPooledKeys(cfg);
+  const ocrKeys = pools.ocr.length > 0 ? orderKeysFromCursor(pools.ocr, "ocr") : ["helloworld"];
+  const canGeminiFallback = (cfg.optGeminiOcrFallback !== false) && pools.gemini.length > 0;
+  const minInterval = (ocrKeys[0] === "helloworld") ? 1800 : 1200;
+
+  // 若 OCR.Space 本月额度已用尽但池内有 Gemini 兜底，直接切 Gemini 视觉识图
+  const nowCheck = new Date();
+  const curMonthKey = nowCheck.getFullYear() + "-" + String(nowCheck.getMonth() + 1).padStart(2, "0");
+  const curUsed = (cfg.ocrMonth === curMonthKey) ? (cfg.ocrUsed || 0) : 0;
+  const curLimit = cfg.ocrLimit || 25000;
+  if (curUsed >= curLimit && canGeminiFallback) {
+    const gRes = await ocrImageWithGemini(imageBase64, requestId);
+    if (gRes.cancelled || gRes.success) return gRes;
+  }
 
   return await ocrQueue(async () => {
     if (isCancelled(requestId)) {
@@ -973,8 +2138,8 @@ async function handleRecognizeText(request) {
       ? imageBase64
       : ("data:image/jpeg;base64," + imageBase64);
 
-    async function doOCRWithRetry(engine) {
-      const maxAttempts = 3;
+    async function doOCRWithRetry(activeKey, engine) {
+      const maxAttempts = 2;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         if (isCancelled(requestId)) {
           const cancelErr = new Error("REQUEST_CANCELLED");
@@ -983,7 +2148,7 @@ async function handleRecognizeText(request) {
         }
         const fd = new FormData();
         fd.append("base64Image",       base64Full);
-        fd.append("apikey",            key);
+        fd.append("apikey",            activeKey);
         fd.append("language",          "eng");
         fd.append("isOverlayRequired", "false");
         fd.append("detectOrientation", "true");
@@ -992,16 +2157,23 @@ async function handleRecognizeText(request) {
 
         const r = await managedFetch("https://api.ocr.space/parse/image", {
           method: "POST",
-          headers: { "apikey": key },
+          headers: { "apikey": activeKey },
           body: fd
         }, requestId, 30000);
 
         if (r.status === 429) {
           if (attempt < maxAttempts - 1) {
-            await sleep(2200 * (attempt + 1), requestId);
+            await sleep(2000 * (attempt + 1), requestId);
             continue;
           }
-          throw new Error("429: 请求过于频繁");
+          const e = new Error("429: 请求过于频繁");
+          e.status = 429;
+          throw e;
+        }
+        if (r.status === 403 || r.status === 401) {
+          const e = new Error("OCR Key 无效 (" + r.status + ")");
+          e.status = r.status;
+          throw e;
         }
         const rawText = await r.text();
         try {
@@ -1012,112 +2184,650 @@ async function handleRecognizeText(request) {
       }
     }
 
-    try {
-      const preferred = (key === "helloworld") ? 1 : 2;
-      let data = await doOCRWithRetry(preferred);
-
-      const isEmpty = !data.ParsedResults || data.ParsedResults.length === 0 ||
-        data.ParsedResults.every((r) => !(r.ParsedText || "").trim());
-
-      if (preferred === 2 && (data.IsErroredOnProcessing || isEmpty) && !isCancelled(requestId)) {
-        await sleep(600, requestId);
-        data = await doOCRWithRetry(1);
+    async function tryGeminiOcrFallback(fallbackErrMsg) {
+      if (!canGeminiFallback || isCancelled(requestId)) {
+        return { success: false, error: fallbackErrMsg };
       }
-
-      if (isCancelled(requestId)) {
-        return { success: false, cancelled: true };
-      }
-
-      if (data.IsErroredOnProcessing) {
-        const errMsg = (Array.isArray(data.ErrorMessage) ? data.ErrorMessage[0] : data.ErrorMessage) || "识别失败";
-        return { success: false, error: "OCR 错误：" + errMsg };
-      }
-
-      const results = data.ParsedResults;
-      if (!results || results.length === 0) {
-        return { success: true, text: "", empty: true };
-      }
-
-      const text = results
-        .map((r) => (r.ParsedText || "").trim())
-        .filter(Boolean)
-        .join("\n")
-        .trim();
-
-      if (!text) {
-        return { success: true, text: "", empty: true };
-      }
-
-      const now = new Date();
-      const monthKey = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
-      const d = await getStorage(["ocrUsed", "ocrMonth", "ocrLimit"]);
-      let used = (d.ocrMonth === monthKey) ? (d.ocrUsed || 0) : 0;
-      const limit = d.ocrLimit || 25000;
-      used++;
-      await new Promise((resolve) => chrome.storage.local.set({ ocrUsed: used, ocrMonth: monthKey }, resolve));
-
-      return {
-        success: true,
-        text,
-        ocrUsed: used,
-        ocrLimit: limit,
-        ocrRemain: Math.max(limit - used, 0)
-      };
-    } catch (err) {
-      if (err && err.isCancelled) {
-        return { success: false, cancelled: true };
-      }
-      const errMsg = err && err.message ? err.message : String(err);
-      if (errMsg.includes("429")) {
-        return {
-          success: false,
-          error: "OCR 过于频繁(429)：已自动重试仍受限，请稍等几秒或在「🔍 OCR/AI」填入免费专属 Key"
-        };
-      }
-      return { success: false, error: "OCR 网络错误：" + errMsg };
+      const gRes = await ocrImageWithGemini(base64Full, requestId);
+      if (gRes.cancelled) return gRes;
+      if (gRes.success) return gRes;
+      return { success: false, error: fallbackErrMsg + "（Google 视觉兜底亦失败：" + (gRes.error || "未知错误") + "）" };
     }
+
+    let lastOcrErr = "OCR 识别失败";
+    for (const activeKey of ocrKeys) {
+      try {
+        const preferred = (activeKey === "helloworld") ? 1 : 2;
+        let data = await doOCRWithRetry(activeKey, preferred);
+
+        const isEmpty = !data.ParsedResults || data.ParsedResults.length === 0 ||
+          data.ParsedResults.every((r) => !(r.ParsedText || "").trim());
+
+        if (preferred === 2 && (data.IsErroredOnProcessing || isEmpty) && !isCancelled(requestId)) {
+          await sleep(600, requestId);
+          data = await doOCRWithRetry(activeKey, 1);
+        }
+
+        if (isCancelled(requestId)) {
+          return { success: false, cancelled: true };
+        }
+
+        if (data.IsErroredOnProcessing) {
+          const errMsg = (Array.isArray(data.ErrorMessage) ? data.ErrorMessage[0] : data.ErrorMessage) || "识别失败";
+          lastOcrErr = "OCR 错误：" + errMsg;
+          continue; // 尝试池内下一个 OCR Key，全部失败后自动切 Gemini 视觉兜底
+        }
+
+        if (pools.ocr.length > 0) markKeyHealthy(pools.ocr, "ocr", activeKey);
+
+        const results = data.ParsedResults;
+        const text = Array.isArray(results)
+          ? results.map((r) => (r.ParsedText || "").trim()).filter(Boolean).join("\n").trim()
+          : "";
+
+        if (!text) {
+          if (canGeminiFallback) {
+            const gRes = await ocrImageWithGemini(base64Full, requestId);
+            if (gRes.cancelled) return gRes;
+            if (gRes.success && !gRes.empty && gRes.text) return gRes;
+          }
+          return { success: true, text: "", empty: true };
+        }
+
+        const now = new Date();
+        const monthKey = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
+        const d = await getStorage(["ocrUsed", "ocrMonth", "ocrLimit"]);
+        let used = (d.ocrMonth === monthKey) ? (d.ocrUsed || 0) : 0;
+        const limit = d.ocrLimit || 25000;
+        used++;
+        await new Promise((resolve) => chrome.storage.local.set({ ocrUsed: used, ocrMonth: monthKey }, resolve));
+
+        return {
+          success: true,
+          text,
+          ocrEngine: "OCR.Space",
+          ocrUsed: used,
+          ocrLimit: limit,
+          ocrRemain: Math.max(limit - used, 0)
+        };
+      } catch (err) {
+        if (err && err.isCancelled) {
+          return { success: false, cancelled: true };
+        }
+        const errMsg = err && err.message ? err.message : String(err);
+        lastOcrErr = errMsg.includes("429")
+          ? "OCR.Space 频繁受限(429)"
+          : ("OCR.Space 异常：" + errMsg);
+      }
+    }
+
+    return await tryGeminiOcrFallback(lastOcrErr);
   }, requestId, minInterval);
 }
 
-// ── 语音转写（支持自动容灾路由与分段连续调用，凭据仅从后台存储读取）──
-async function handleTranscribeAudio(request) {
+// ── Whisper verbose_json 静音幻觉段过滤（防止纯背景音/静音胡编台词）──
+const WHISPER_SILENCE_BOILERPLATE_RE = /^(thank you( very much)?( for watching)?|thanks( for watching)?|subtitles? by .*|amara\.org.*|please subscribe.*|like and subscribe.*|you\.?|bye\.?|♪+|\[music\]|\(music\))[\s.!。！]*$/i;
+
+function extractCleanWhisperText(data) {
+  if (!data || typeof data !== "object") {
+    return { text: "", allFilteredAsSilence: false };
+  }
+  const rawFull = typeof data.text === "string" ? data.text.trim() : "";
+  const segs = Array.isArray(data.segments) ? data.segments : null;
+  if (!segs || segs.length === 0) {
+    return { text: rawFull, allFilteredAsSilence: false };
+  }
+
+  const kept = [];
+  let prevNorm = "";
+  let repeatCount = 0;
+
+  for (const seg of segs) {
+    const t = typeof seg?.text === "string" ? seg.text.trim() : "";
+    if (!t) continue;
+
+    const noSpeech = typeof seg.no_speech_prob === "number" ? seg.no_speech_prob : 0;
+    const avgLogprob = typeof seg.avg_logprob === "number" ? seg.avg_logprob : 0;
+    const compRatio = typeof seg.compression_ratio === "number" ? seg.compression_ratio : 1;
+
+    // 1. 高置信静音段直接剔除
+    if (noSpeech >= 0.80) continue;
+    // 2. 中高静音概率 + 极低语言置信度（典型乱编幻觉）
+    if (noSpeech >= 0.62 && avgLogprob <= -1.05) continue;
+    // 3. 经典静音模板幻觉词（如 "Thank you for watching."）
+    if (noSpeech >= 0.45 && WHISPER_SILENCE_BOILERPLATE_RE.test(t)) continue;
+    // 4. 异常高压缩比复读幻觉（纯音乐下 Whisper 反复重复同一句）
+    if (compRatio >= 2.8 && avgLogprob <= -0.9) continue;
+
+    // 5. 抑制连续完全重复的短句复读（连续 3 次及以上忽略多余复读）
+    const norm = t.toLowerCase().replace(/\s+/g, " ");
+    if (norm === prevNorm) {
+      repeatCount++;
+      if (repeatCount >= 2) continue;
+    } else {
+      prevNorm = norm;
+      repeatCount = 0;
+    }
+
+    kept.push(t);
+  }
+
+  if (kept.length === 0 && rawFull) {
+    return { text: "", allFilteredAsSilence: true };
+  }
+  return { text: kept.join(" ").trim(), allFilteredAsSilence: false };
+}
+
+// ── 多引擎语音转写（支持智能 Key 池：优先 Google Gemini 小语种直出 → 备选 Groq Whisper 多 Key 轮询）──
+async function transcribeAudioWithGroq(audioBase64, mimeType, chosenModel, requestId) {
+  const cfg = await getStorage(["aiKeyPool", "groqKey"]);
+  const rawKeys = getPooledKeys(cfg).groq;
+  if (rawKeys.length === 0) return { success: false, error: "Key 池中未配置 Groq Key" };
+
+  const orderedKeys = orderKeysFromCursor(rawKeys, "groq");
+  let lastRes = null;
+
+  for (const activeKey of orderedKeys) {
+    const res = await groqQueue(() => callGroqWithFailover({
+      kind: "transcribe",
+      groqKey: activeKey,
+      audioBase64,
+      mimeType: mimeType || "audio/webm",
+      model: chosenModel,
+      requestId
+    }, true), requestId);
+
+    if (res.cancelled) {
+      return { success: false, cancelled: true, error: "语音转写已取消" };
+    }
+    if (res.ok && res.data && typeof res.data.text === "string") {
+      markKeyHealthy(rawKeys, "groq", activeKey);
+      const cleaned = extractCleanWhisperText(res.data);
+      if (cleaned.allFilteredAsSilence) {
+        return {
+          success: false,
+          isSilence: true,
+          error: "未检测到清晰人声（音频可能静音或仅含背景音乐，已过滤 Whisper 静音幻觉）。请确认视频已取消静音 🔊 后重试"
+        };
+      }
+      return {
+        success: true,
+        text: cleaned.text,
+        zh: "",
+        language: res.data.language || "",
+        duration: res.data.duration || 0,
+        routeUsed: res.routeLabel || "",
+        modelUsed: chosenModel,
+        providerUsed: "groq"
+      };
+    }
+    lastRes = res;
+    if (res.httpStatus === 429 || res.httpStatus === 401) {
+      continue; // 自动轮询池内下一个 Groq Key
+    }
+    break;
+  }
+
+  return {
+    success: false,
+    error: "Groq Whisper 识别失败：" + (lastRes?.error || "未返回有效文本"),
+    attempts: lastRes?.attempts || []
+  };
+}
+
+async function handleTranscribeAudio(request, onProgress) {
+  const report = typeof onProgress === "function" ? onProgress : () => {};
   if (!request.audioBase64 || typeof request.audioBase64 !== "string") {
     return { success: false, error: "音频数据为空" };
   }
   const requestId = typeof request.requestId === "string" ? request.requestId : "";
+  const cfg = await getStorage([
+    "speechProvider", "translateProvider", "speechModel", "aiKeyPool", "geminiKey", "groqKey"
+  ]);
+  const pools      = getPooledKeys(cfg);
+  const pref       = (cfg.speechProvider || "auto").trim();
+  const trPref     = (cfg.translateProvider || "auto").trim();
+  const hasGemini  = pools.gemini.length > 0;
+  const hasGroq    = pools.groq.length > 0;
+  const allowedModels = ["whisper-large-v3", "whisper-large-v3-turbo"];
+  const chosenGroqModel = allowedModels.includes(cfg.speechModel) ? cfg.speechModel : "whisper-large-v3";
+  const mimeType   = typeof request.mimeType === "string" ? request.mimeType : "audio/webm";
 
-  const res = await groqQueue(() => callGroqWithFailover({
-    kind: "transcribe",
-    audioBase64: request.audioBase64,
-    mimeType: typeof request.mimeType === "string" ? request.mimeType : "audio/webm",
-    model: "whisper-large-v3-turbo",
-    requestId
-  }, false), requestId);
+  // 仅当翻译策略为 auto 或 gemini 时，让 Gemini 一步输出原文 + 中文翻译（省一半时间与额度）
+  const geminiOneShotTranslate = (trPref === "auto" || trPref === "gemini");
 
-  if (res.cancelled) {
-    return { success: false, cancelled: true, error: "语音转写已取消" };
+  const providers = [];
+  if (pref === "gemini") {
+    if (!hasGemini) return { success: false, error: "已锁定仅用 Google Gemini，请往 Key 池丢入 Google Gemini Key (AIza...)" };
+    providers.push("gemini");
+  } else if (pref === "groq") {
+    if (!hasGroq) return { success: false, error: "已锁定仅用 Groq Whisper，请往 Key 池丢入 Groq Key (gsk_...)" };
+    providers.push("groq");
+  } else {
+    if (hasGemini) providers.push("gemini");
+    if (hasGroq)   providers.push("groq");
   }
-  if (res.ok && res.data && typeof res.data.text === "string") {
+
+  if (providers.length === 0) {
+    return { success: false, error: "请先在插件「🔍 OCR/AI」的 Key 池中丢入 Google Gemini Key（推荐）或 Groq Key" };
+  }
+
+  let lastRes = null;
+  for (let pIdx = 0; pIdx < providers.length; pIdx++) {
+    const p = providers[pIdx];
+    if (p === "groq") {
+      report(pIdx > 0 ? "Gemini 暂不可用，自动切换 Groq Whisper..." : `正在调用 Groq (${chosenGroqModel})...`);
+    }
+    const res = p === "gemini"
+      ? await transcribeAudioWithGemini(request.audioBase64, mimeType, geminiOneShotTranslate, requestId, report)
+      : await transcribeAudioWithGroq(request.audioBase64, mimeType, chosenGroqModel, requestId);
+
+    if (res.cancelled || res.success || res.isSilence) {
+      return res;
+    }
+    lastRes = res;
+  }
+
+  return lastRes || { success: false, error: "语音识别失败，请检查 Key 池配置" };
+}
+
+// ── 一键体检整个 Key 池（支持 Gemini / NVIDIA / Groq / OCR.Space）──
+async function testSingleOcrKey(ocrKey) {
+  const startMs = Date.now();
+  try {
+    const fd = new FormData();
+    fd.append("base64Image", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC");
+    fd.append("apikey", ocrKey);
+    fd.append("language", "eng");
+    fd.append("OCREngine", "1");
+    const r = await managedFetch("https://api.ocr.space/parse/image", {
+      method: "POST",
+      headers: { "apikey": ocrKey },
+      body: fd
+    }, "", 20000);
+    const latencyMs = Date.now() - startMs;
+    const txt = await r.text();
+    let parsed = null;
+    try { parsed = JSON.parse(txt); } catch (e) {}
+    if (r.status === 403 || r.status === 401 || /invalid/i.test(txt)) {
+      return { ok: false, latencyMs, detail: "Key 无效 (" + r.status + ")" };
+    }
+    if (r.status === 429) {
+      return { ok: false, latencyMs, detail: "限流 429（稍后再试）" };
+    }
+    if (r.ok && parsed && !parsed.IsErroredOnProcessing) {
+      return { ok: true, latencyMs, detail: "OCR.Space 可用" };
+    }
+    const msg = (Array.isArray(parsed?.ErrorMessage) ? parsed.ErrorMessage[0] : parsed?.ErrorMessage) || ("HTTP " + r.status);
+    return { ok: false, latencyMs, detail: String(msg).slice(0, 80) };
+  } catch (err) {
+    return { ok: false, latencyMs: Date.now() - startMs, detail: err?.message || "网络异常" };
+  }
+}
+
+async function handleTestKeyPool(request) {
+  const cfg = await getStorage(["aiKeyPool", "geminiKey", "nvidiaKey", "groqKey", "visionKey", "gasUrl"]);
+  const gasUrl = request.gasUrl != null ? request.gasUrl : cfg.gasUrl;
+  const items = Array.isArray(request.pool) ? request.pool : [];
+  const results = [];
+  let bestGeminiModel = "";
+
+  for (const item of items) {
+    const type = item?.type;
+    const key  = typeof item?.key === "string" ? item.key.trim() : "";
+    if (!type || !key) continue;
+
+    if (type === "gemini") {
+      const res = await callGeminiWithFailover({ kind: "test", geminiKey: key, gasUrl }, true);
+      const flashModels = res.ok && res.data ? extractPreferredGeminiFlashModels(res.data) : [];
+      const rec = flashModels[0] || "";
+      if (rec && !bestGeminiModel) {
+        bestGeminiModel = rec;
+        chrome.storage.local.set({
+          geminiDetectedModel: rec,
+          geminiLiveModels: flashModels.slice(0, 12),
+          geminiModelsUpdatedAt: Date.now()
+        });
+      }
+      results.push({
+        type, key, ok: Boolean(res.ok), latencyMs: res.latencyMs || 0,
+        detail: res.ok
+          ? `${res.routeLabel}${rec ? " · " + rec : ""}`
+          : (res.error || "连接失败"),
+        recommendedModel: rec,
+        models: flashModels
+      });
+    } else if (type === "nvidia") {
+      const res = await callNvidiaWithFailover({ kind: "test", nvidiaKey: key, gasUrl }, true);
+      results.push({
+        type, key, ok: Boolean(res.ok), latencyMs: res.latencyMs || 0,
+        detail: res.ok ? `${res.routeLabel} · 通畅` : (res.error || "连接失败")
+      });
+    } else if (type === "groq") {
+      const res = await callGroqWithFailover({ kind: "test", groqKey: key, gasUrl }, true);
+      results.push({
+        type, key, ok: Boolean(res.ok), latencyMs: res.latencyMs || 0,
+        detail: res.ok ? `${res.routeLabel} · 通畅` : (res.error || "连接失败")
+      });
+    } else if (type === "ocr") {
+      const res = await testSingleOcrKey(key);
+      results.push({
+        type, key, ok: Boolean(res.ok), latencyMs: res.latencyMs || 0,
+        detail: res.detail || (res.ok ? "可用" : "失败")
+      });
+    }
+  }
+  return { success: true, results, recommendedGeminiModel: bestGeminiModel };
+}
+
+// ============================================================
+//  自动更新系统：1) AI 模型列表自动同步  2) 插件 GitHub 版本自动检查
+// ============================================================
+
+const AUTO_SYNC_ALARM_NAME = "fbs_auto_sync";
+const DEFAULT_UPDATE_REPO  = "Jovan-Fu/chrome-extension-2.1";
+const MODEL_SYNC_TTL_MS    = 12 * 3600 * 1000;
+const UPDATE_CHECK_TTL_MS  = 12 * 3600 * 1000;
+
+function normalizeGithubRepo(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  s = s.replace(/^https?:\/\/(?:www\.)?github\.com\//i, "");
+  s = s.replace(/\.git(?:\/.*)?$/i, "");
+  s = s.replace(/\/(?:releases|tags|tree|blob|issues)(?:\/.*)?$/i, "");
+  s = s.replace(/^\/+|\/+$/g, "");
+  const parts = s.split("/").filter(Boolean);
+  if (parts.length < 2) return "";
+  const repo = `${parts[0]}/${parts[1]}`;
+  return /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repo) ? repo : "";
+}
+
+function compareSemver(a, b) {
+  const parse = (v) => String(v || "")
+    .trim()
+    .replace(/^[vV]/, "")
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function isSafeGithubUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    return h === "github.com" || h === "api.github.com" || h === "objects.githubusercontent.com" || h.endsWith(".githubusercontent.com");
+  } catch (e) {
+    return false;
+  }
+}
+
+function setExtensionUpdateBadge(hasUpdate) {
+  try {
+    if (!chrome.action || !chrome.action.setBadgeText) return;
+    if (hasUpdate) {
+      chrome.action.setBadgeText({ text: "NEW" });
+      if (chrome.action.setBadgeBackgroundColor) {
+        chrome.action.setBadgeBackgroundColor({ color: "#137333" });
+      }
+    } else {
+      chrome.action.setBadgeText({ text: "" });
+    }
+  } catch (e) {}
+}
+
+async function refreshGeminiLiveModels(force, requestId) {
+  const cfg = await getStorage(["aiKeyPool", "geminiKey", "geminiLiveModels", "geminiModelsUpdatedAt", "geminiDetectedModel"]);
+  const now = Date.now();
+  const cachedModels = Array.isArray(cfg.geminiLiveModels)
+    ? cfg.geminiLiveModels.filter((m) => typeof m === "string" && m && !isRetiredGeminiModel(m))
+    : [];
+  if (!force && cachedModels.length > 0 && cfg.geminiModelsUpdatedAt && (now - cfg.geminiModelsUpdatedAt) < MODEL_SYNC_TTL_MS) {
     return {
       success: true,
-      text: res.data.text.trim(),
-      language: res.data.language || "",
-      duration: res.data.duration || 0,
-      routeUsed: res.routeLabel || ""
+      fromCache: true,
+      models: cachedModels,
+      recommendedModel: cachedModels[0] || "",
+      updatedAt: cfg.geminiModelsUpdatedAt
     };
   }
-  return {
-    success: false,
-    error: "Whisper 识别失败：" + (res.error || "未返回有效文本"),
-    attempts: res.attempts || []
-  };
+
+  const rawKeys = getPooledKeys(cfg).gemini;
+  if (rawKeys.length === 0) {
+    return { success: false, noKey: true, error: "Key 池尚未添加 Google Gemini Key，暂无法在线同步最新模型", models: cachedModels };
+  }
+
+  const orderedKeys = orderKeysFromCursor(rawKeys, "gemini");
+  let lastErr = "同步模型列表失败";
+  for (const activeKey of orderedKeys) {
+    const res = await callGeminiWithFailover({ kind: "test", geminiKey: activeKey, requestId }, true);
+    if (res.cancelled) return { success: false, cancelled: true, error: "已取消" };
+    if (res.ok && res.data) {
+      const liveModels = extractPreferredGeminiFlashModels(res.data).slice(0, 12);
+      if (liveModels.length > 0) {
+        const ts = Date.now();
+        await new Promise((r) => chrome.storage.local.set({
+          geminiLiveModels: liveModels,
+          geminiDetectedModel: liveModels[0],
+          geminiModelsUpdatedAt: ts
+        }, r));
+        return {
+          success: true,
+          fromCache: false,
+          models: liveModels,
+          recommendedModel: liveModels[0],
+          routeUsed: res.routeLabel || "",
+          updatedAt: ts
+        };
+      }
+    }
+    lastErr = res.error || lastErr;
+  }
+  return { success: false, error: lastErr, models: cachedModels };
+}
+
+async function handleCheckExtensionUpdate(opts) {
+  const force = Boolean(opts && opts.force);
+  const cfg = await getStorage(["updateRepo", "optAutoCheckUpdate", "updateStatus", "dismissedUpdateVersion"]);
+  const rawRepo = (opts && opts.repo !== undefined) ? opts.repo : cfg.updateRepo;
+  const repo = normalizeGithubRepo(rawRepo) || DEFAULT_UPDATE_REPO;
+  const currentVersion = (chrome.runtime && chrome.runtime.getManifest)
+    ? (chrome.runtime.getManifest().version || "2.4")
+    : "2.4";
+
+  if (!repo) {
+    setExtensionUpdateBadge(false);
+    return {
+      success: true,
+      configured: false,
+      currentVersion,
+      hasUpdate: false,
+      message: "尚未配置 GitHub 仓库地址"
+    };
+  }
+
+  const now = Date.now();
+  const prev = cfg.updateStatus;
+  if (!force && prev && prev.repo === repo && prev.checkedAt && (now - prev.checkedAt) < UPDATE_CHECK_TTL_MS) {
+    const stillHasUpdate = Boolean(prev.latestVersion && compareSemver(prev.latestVersion, currentVersion) > 0);
+    const dismissed = Boolean(stillHasUpdate && cfg.dismissedUpdateVersion === prev.latestVersion);
+    setExtensionUpdateBadge(stillHasUpdate && !dismissed);
+    return {
+      success: true,
+      configured: true,
+      fromCache: true,
+      ...prev,
+      currentVersion,
+      hasUpdate: stillHasUpdate,
+      dismissed
+    };
+  }
+
+  try {
+    let latestVersion = "";
+    let releaseUrl    = `https://github.com/${repo}/releases`;
+    let downloadUrl   = "";
+    let notes         = "";
+    let publishedAt   = "";
+
+    const relResp = await managedFetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      method: "GET",
+      headers: { "Accept": "application/vnd.github+json" }
+    }, "", 10000);
+
+    if (relResp.ok) {
+      const rel = await relResp.json();
+      latestVersion = String(rel?.tag_name || rel?.name || "").trim();
+      if (isSafeGithubUrl(rel?.html_url)) releaseUrl = rel.html_url;
+      notes = String(rel?.body || "").replace(/\r\n/g, "\n").trim().slice(0, 420);
+      publishedAt = String(rel?.published_at || "");
+      const assets = Array.isArray(rel?.assets) ? rel.assets : [];
+      const pkgAsset = assets.find((a) => /\.(?:7z|zip)$/i.test(String(a?.name || "")) && isSafeGithubUrl(a?.browser_download_url));
+      if (pkgAsset) {
+        downloadUrl = pkgAsset.browser_download_url;
+      } else if (isSafeGithubUrl(rel?.zipball_url)) {
+        downloadUrl = rel.zipball_url;
+      } else {
+        downloadUrl = releaseUrl;
+      }
+    } else if (relResp.status === 404) {
+      const tagResp = await managedFetch(`https://api.github.com/repos/${repo}/tags?per_page=1`, {
+        method: "GET",
+        headers: { "Accept": "application/vnd.github+json" }
+      }, "", 10000);
+      if (tagResp.ok) {
+        const tags = await tagResp.json();
+        if (Array.isArray(tags) && tags.length > 0 && tags[0]?.name) {
+          latestVersion = String(tags[0].name).trim();
+          releaseUrl = `https://github.com/${repo}/releases/tag/${encodeURIComponent(latestVersion)}`;
+          downloadUrl = isSafeGithubUrl(tags[0].zipball_url) ? tags[0].zipball_url : releaseUrl;
+        }
+      } else {
+        return { success: false, configured: true, currentVersion, error: `无法访问仓库 ${repo}（请确认仓库公开且拼写正确，HTTP ${tagResp.status}）` };
+      }
+    } else {
+      return { success: false, configured: true, currentVersion, error: `GitHub 检查更新失败 (HTTP ${relResp.status})` };
+    }
+
+    const cleanLatest = latestVersion.replace(/^[vV]/, "");
+    const hasUpdate = Boolean(cleanLatest && compareSemver(cleanLatest, currentVersion) > 0);
+    const dismissed = Boolean(hasUpdate && cfg.dismissedUpdateVersion === cleanLatest);
+    const statusObj = {
+      repo,
+      currentVersion,
+      latestVersion: cleanLatest || currentVersion,
+      hasUpdate,
+      releaseUrl,
+      downloadUrl: downloadUrl || releaseUrl,
+      notes,
+      publishedAt,
+      checkedAt: Date.now()
+    };
+    await new Promise((r) => chrome.storage.local.set({ updateStatus: statusObj }, r));
+    setExtensionUpdateBadge(hasUpdate && !dismissed);
+    return { success: true, configured: true, fromCache: false, dismissed, ...statusObj };
+  } catch (err) {
+    return {
+      success: false,
+      configured: true,
+      currentVersion,
+      error: "连接 GitHub 检查更新失败：" + (err?.message || String(err))
+    };
+  }
+}
+
+async function runPeriodicAutoSync() {
+  const cfg = await getStorage(["optAutoCheckUpdate", "updateRepo", "aiKeyPool", "geminiKey"]);
+  if (cfg.optAutoCheckUpdate === false) return;
+  if (getPooledKeys(cfg).gemini.length > 0) {
+    await refreshGeminiLiveModels(false).catch(() => {});
+  }
+  if (normalizeGithubRepo(cfg.updateRepo) || DEFAULT_UPDATE_REPO) {
+    await handleCheckExtensionUpdate({ force: false }).catch(() => {});
+  }
+}
+
+function ensureAutoSyncAlarm() {
+  try {
+    if (chrome.alarms && chrome.alarms.create) {
+      chrome.alarms.create(AUTO_SYNC_ALARM_NAME, { delayInMinutes: 1, periodInMinutes: 720 });
+    }
+  } catch (e) {}
+}
+
+if (chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    ensureAutoSyncAlarm();
+    runPeriodicAutoSync().catch(() => {});
+  });
+}
+if (chrome.runtime && chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureAutoSyncAlarm();
+    runPeriodicAutoSync().catch(() => {});
+  });
+}
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === AUTO_SYNC_ALARM_NAME) {
+      runPeriodicAutoSync().catch(() => {});
+    }
+  });
+}
+
+// ── 0 秒官方字幕安全拉取代理（严格域名白名单 + 6 秒快速超时 + 防 SSRF）──
+async function handleFetchSubtitleTrack(request) {
+  const rawUrl = typeof request.url === "string" ? request.url.trim() : "";
+  if (!rawUrl) return { success: false, error: "字幕地址为空" };
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (e) {
+    return { success: false, error: "字幕地址格式无效" };
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    return { success: false, error: "字幕地址协议不安全" };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isPrivateOrLocalHost(host) || !ALLOWED_SUBTITLE_CDN_DOMAINS.some((d) => matchesDomainSuffix(host, d))) {
+    return { success: false, error: "字幕域名不在白名单内" };
+  }
+
+  const reqId = typeof request.requestId === "string" ? request.requestId : "";
+  try {
+    const resp = await managedFetch(parsed.href, {
+      method: "GET",
+      credentials: matchesDomainSuffix(host, "youtube.com") ? "include" : "omit",
+      headers: { "Accept": "text/vtt, text/plain, application/json, application/xml, */*" }
+    }, reqId, 6500);
+    if (!resp.ok) {
+      return { success: false, error: "字幕响应异常 (HTTP " + resp.status + ")" };
+    }
+    const text = await resp.text();
+    if (!text || text.length > 2 * 1024 * 1024) {
+      return { success: false, error: "字幕内容为空或超限" };
+    }
+    return { success: true, text };
+  } catch (err) {
+    return { success: false, error: err?.message || "拉取字幕失败" };
+  }
 }
 
 // ── 上传至 Google Apps Script（后台直接读取配置与可选 GCP 服务账号 JSON）──
 async function handleUploadToGAS(request, sender) {
   const cfg = await getStorage([
     "gasUrl", "sheetId", "folderId", "sheetName",
-    "optDownload", "optFolder", "optNotes", "optUrl", "layoutMode", "serviceAccount"
+    "optDownload", "optFolder", "optNotes", "optUrl",
+    "optMetricsInNotes", "optMetricsRow", "layoutMode", "serviceAccount"
   ]);
 
   let validatedGasUrl;
@@ -1146,8 +2856,20 @@ async function handleUploadToGAS(request, sender) {
     }
   } catch (e) {}
 
-  const importanceVal = ["normal", "important", "mustsee"].includes(p.importance) ? p.importance : "normal";
-  const layoutModeVal = cfg.layoutMode === "vertical" ? "vertical" : "horizontal";
+  const importanceVal     = ["normal", "important", "mustsee"].includes(p.importance) ? p.importance : "normal";
+  const layoutModeVal     = cfg.layoutMode === "vertical" ? "vertical" : "horizontal";
+  const optMetricsInNotes = (cfg.optMetricsInNotes !== false);
+  const optMetricsRow     = (cfg.optMetricsRow === true);
+  const metricsText       = typeof p.metricsText === "string" ? p.metricsText.trim().slice(0, 300) : "";
+
+  let finalNotes = (cfg.optNotes !== false && typeof p.notes === "string") ? p.notes.trim().slice(0, 39600) : "";
+  if (cfg.optNotes !== false && optMetricsInNotes && metricsText) {
+    if (!finalNotes) {
+      finalNotes = metricsText;
+    } else if (!finalNotes.startsWith(metricsText)) {
+      finalNotes = metricsText + "\n" + finalNotes;
+    }
+  }
 
   const cleanPayload = {
     action:         "upload",
@@ -1157,7 +2879,9 @@ async function handleUploadToGAS(request, sender) {
     platform:       typeof p.platform === "string" ? p.platform.slice(0, 40) : "Web",
     date:           typeof p.date === "string" ? p.date.slice(0, 20) : "",
     category:       typeof p.category === "string" ? p.category.slice(0, 100) : "默认",
-    notes:          (cfg.optNotes !== false && typeof p.notes === "string") ? p.notes.slice(0, 40000) : "",
+    notes:          finalNotes,
+    metricsText,
+    optMetricsRow,
     importance:     importanceVal,
     sheetId:        String(cfg.sheetId).trim(),
     folderId:       String(cfg.folderId).trim(),
@@ -1208,18 +2932,26 @@ chrome.runtime.onMessage.addListener(function(request, sender, sendResponse) {
 
   // ── 仅返回布尔配置状态（绝不向内容脚本泄露任何真实密钥）──
   if (request.action === "getConfigStatus") {
-    getStorage(["gasUrl", "sheetId", "folderId", "groqKey", "visionKey"])
+    getStorage(["gasUrl", "sheetId", "folderId", "aiKeyPool", "groqKey", "geminiKey", "nvidiaKey", "visionKey", "optGeminiOcrFallback"])
       .then((cfg) => {
         let validGasUrl = false;
         try {
           if (cfg.gasUrl) { validateGasUrl(cfg.gasUrl); validGasUrl = true; }
         } catch (e) {}
+        const pools        = getPooledKeys(cfg);
+        const hasGroqKey   = pools.groq.length > 0;
+        const hasGeminiKey = pools.gemini.length > 0;
+        const hasNvidiaKey = pools.nvidia.length > 0;
         sendResponse({
           success: true,
           hasGasUrl: validGasUrl,
           hasSheetConfig: Boolean((cfg.sheetId || "").trim() && (cfg.folderId || "").trim()),
-          hasGroqKey: Boolean((cfg.groqKey || "").trim()),
-          hasVisionKey: Boolean((cfg.visionKey || "").trim())
+          hasGroqKey,
+          hasGeminiKey,
+          hasNvidiaKey,
+          hasSpeechKey: hasGeminiKey || hasGroqKey,
+          optGeminiOcrFallback: cfg.optGeminiOcrFallback !== false,
+          hasVisionKey: pools.ocr.length > 0
         });
       })
       .catch(() => sendResponse({ success: false }));
@@ -1231,6 +2963,64 @@ chrome.runtime.onMessage.addListener(function(request, sender, sendResponse) {
     markCancelled(request.requestId);
     sendResponse({ success: true });
     return false;
+  }
+
+  // ── 台词缓存有界写入与清理（收口至后台执行，避免内容脚本拉取全量本地存储）──
+  if (request.action === "saveSpeechCache") {
+    if (!fromContent) {
+      sendResponse({ success: false, error: "未授权的缓存写入来源" });
+      return false;
+    }
+    const cacheKey = typeof request.cacheKey === "string" ? request.cacheKey.trim() : "";
+    const entry = (request.resultData && typeof request.resultData === "object" && !Array.isArray(request.resultData))
+      ? request.resultData
+      : null;
+    if (!/^stt_[a-zA-Z0-9._:-]{1,180}$/.test(cacheKey) || !entry || typeof entry.text !== "string") {
+      sendResponse({ success: false, error: "台词缓存参数无效" });
+      return false;
+    }
+    const cleanEntry = {
+      text: entry.text.slice(0, 60000),
+      zh: typeof entry.zh === "string" ? entry.zh.slice(0, 60000) : "",
+      language: typeof entry.language === "string" ? entry.language.slice(0, 60) : "",
+      coveredSec: Number.isFinite(entry.coveredSec) ? Math.max(0, Math.round(entry.coveredSec)) : 0,
+      videoDuration: Number.isFinite(entry.videoDuration) ? Math.max(0, Math.round(entry.videoDuration)) : 0,
+      segmentsCount: Number.isFinite(entry.segmentsCount) ? Math.max(0, Math.round(entry.segmentsCount)) : 0,
+      routeUsed: typeof entry.routeUsed === "string" ? entry.routeUsed.slice(0, 100) : "",
+      modelUsed: typeof entry.modelUsed === "string" ? entry.modelUsed.slice(0, 100) : "",
+      cacheKey,
+      url: typeof entry.url === "string" ? entry.url.slice(0, 500) : "",
+      time: (typeof entry.time === "number" && entry.time > 0) ? entry.time : Date.now()
+    };
+    const MAX_STT_ENTRIES = 50;
+    const STT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+    chrome.storage.local.get(null, (all) => {
+      const now = Date.now();
+      const toRemove = [];
+      const validEntries = [];
+      Object.keys(all || {}).forEach((k) => {
+        if (!k.startsWith("stt_") || k === cacheKey) return;
+        const item = all[k];
+        const ts = (item && typeof item.time === "number") ? item.time : 0;
+        if (!ts || (now - ts) >= STT_TTL_MS) {
+          toRemove.push(k);
+        } else {
+          validEntries.push({ key: k, time: ts });
+        }
+      });
+      if (validEntries.length >= MAX_STT_ENTRIES) {
+        validEntries.sort((a, b) => a.time - b.time);
+        const excess = validEntries.length - MAX_STT_ENTRIES + 1;
+        for (let i = 0; i < excess; i++) toRemove.push(validEntries[i].key);
+      }
+      const doSave = () => chrome.storage.local.set({ [cacheKey]: cleanEntry }, () => sendResponse({ success: true }));
+      if (toRemove.length > 0) {
+        chrome.storage.local.remove(toRemove, doSave);
+      } else {
+        doSave();
+      }
+    });
+    return true;
   }
 
   // ── 截图（仅限白名单内容脚本标签页，且锁定当前窗口）──
@@ -1294,6 +3084,18 @@ chrome.runtime.onMessage.addListener(function(request, sender, sendResponse) {
     return true;
   }
 
+  // ── 0 秒官方字幕轨安全拉取（仅限白名单内容脚本）──
+  if (request.action === "fetchSubtitleTrack") {
+    if (!fromContent) {
+      sendResponse({ success: false, error: "未授权的字幕拉取来源" });
+      return false;
+    }
+    handleFetchSubtitleTrack(request)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   // ── 语音识别（仅限白名单内容脚本；凭据由后台读取）──
   if (request.action === "transcribeAudio") {
     if (!fromContent) {
@@ -1303,6 +3105,123 @@ chrome.runtime.onMessage.addListener(function(request, sender, sendResponse) {
     handleTranscribeAudio(request)
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+
+  // ── 一键体检整个 Key 池（仅限扩展设置弹窗）──
+  if (request.action === "testKeyPool") {
+    if (!fromPopup) {
+      sendResponse({ success: false, error: "仅允许在扩展设置面板中执行 Key 池体检", results: [] });
+      return false;
+    }
+    handleTestKeyPool(request)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ success: false, error: err?.message || String(err), results: [] }));
+    return true;
+  }
+
+  // ── 在线同步最新在役 Gemini 模型列表（仅限扩展设置弹窗）──
+  if (request.action === "syncGeminiModels") {
+    if (!fromPopup) {
+      sendResponse({ success: false, error: "仅允许在扩展设置面板中同步模型列表" });
+      return false;
+    }
+    refreshGeminiLiveModels(request.force !== false)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  // ── 检查插件 GitHub 最新版本（仅限扩展设置弹窗）──
+  if (request.action === "checkExtensionUpdate") {
+    if (!fromPopup) {
+      sendResponse({ success: false, error: "仅允许在扩展设置面板中检查更新" });
+      return false;
+    }
+    handleCheckExtensionUpdate({ force: Boolean(request.force), repo: request.repo })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  // ── 忽略当前提醒的新版本并清除角标（仅限扩展设置弹窗）──
+  if (request.action === "dismissUpdateVersion") {
+    if (!fromPopup) {
+      sendResponse({ success: false });
+      return false;
+    }
+    const ver = typeof request.version === "string" ? request.version.trim().slice(0, 32) : "";
+    chrome.storage.local.set({ dismissedUpdateVersion: ver }, () => {
+      setExtensionUpdateBadge(false);
+      sendResponse({ success: true });
+    });
+    return true;
+  }
+
+  // ── 一键测试 Google Gemini Key 并自动探测最新可用 Flash 模型（仅限扩展设置弹窗）──
+  if (request.action === "testGeminiConnection") {
+    if (!fromPopup) {
+      sendResponse({ success: false, error: "仅允许在扩展设置面板中执行通道诊断", attempts: [] });
+      return false;
+    }
+    callGeminiWithFailover({
+      kind: "test",
+      geminiKey: request.geminiKey,
+      geminiRouteMode: request.geminiRouteMode,
+      gasUrl: request.gasUrl
+    }, true)
+      .then((res) => {
+        const flashModels = res.ok && res.data ? extractPreferredGeminiFlashModels(res.data) : [];
+        const recommendedModel = flashModels[0] || "";
+        if (recommendedModel) {
+          chrome.storage.local.set({
+            geminiDetectedModel: recommendedModel,
+            geminiLiveModels: flashModels.slice(0, 12),
+            geminiModelsUpdatedAt: Date.now()
+          });
+        }
+        sendResponse({
+          success: Boolean(res.ok),
+          routeUsed: res.routeLabel || "",
+          latencyMs: res.latencyMs || 0,
+          models: flashModels,
+          recommendedModel,
+          modelCount: Array.isArray(res.data?.models) ? res.data.models.length : 0,
+          attempts: res.attempts || [],
+          error: res.ok ? "" : (res.error || "Gemini 测试失败")
+        });
+      })
+      .catch((err) => {
+        sendResponse({ success: false, error: err && err.message ? err.message : String(err), attempts: [] });
+      });
+    return true;
+  }
+
+  // ── 一键测试 NVIDIA NIM Key（仅限扩展设置弹窗）──
+  if (request.action === "testNvidiaConnection") {
+    if (!fromPopup) {
+      sendResponse({ success: false, error: "仅允许在扩展设置面板中执行通道诊断", attempts: [] });
+      return false;
+    }
+    callNvidiaWithFailover({
+      kind: "test",
+      nvidiaKey: request.nvidiaKey,
+      nvidiaRouteMode: request.nvidiaRouteMode,
+      gasUrl: request.gasUrl
+    }, true)
+      .then((res) => {
+        sendResponse({
+          success: Boolean(res.ok),
+          routeUsed: res.routeLabel || "",
+          latencyMs: res.latencyMs || 0,
+          modelCount: Array.isArray(res.data?.data) ? res.data.data.length : 0,
+          attempts: res.attempts || [],
+          error: res.ok ? "" : (res.error || "NVIDIA 测试失败")
+        });
+      })
+      .catch((err) => {
+        sendResponse({ success: false, error: err && err.message ? err.message : String(err), attempts: [] });
+      });
     return true;
   }
 
@@ -1358,3 +3277,71 @@ chrome.runtime.onMessage.addListener(function(request, sender, sendResponse) {
 
   return false;
 });
+
+// ── MV3 防休眠长连接通道（语音识别 / 翻译实时推进度 + 每 12 秒保活永不 30s 断连）──
+if (chrome.runtime && chrome.runtime.onConnect) {
+  chrome.runtime.onConnect.addListener(function(port) {
+    if (!port || port.name !== "fbs_ai_stream") return;
+    if (!isAllowedContentSender(port.sender)) {
+      try { port.disconnect(); } catch (e) {}
+      return;
+    }
+
+    let disconnected = false;
+    let activeReqId  = "";
+    let keepaliveTimer = null;
+
+    const clearKeepalive = () => {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    };
+
+    const safePost = (msg) => {
+      if (disconnected) return;
+      try { port.postMessage(msg); } catch (e) { disconnected = true; clearKeepalive(); }
+    };
+
+    port.onDisconnect.addListener(() => {
+      disconnected = true;
+      clearKeepalive();
+      if (activeReqId) markCancelled(activeReqId);
+    });
+
+    port.onMessage.addListener((req) => {
+      if (!req || typeof req.action !== "string") return;
+      activeReqId = typeof req.requestId === "string" ? req.requestId : "";
+
+      clearKeepalive();
+      keepaliveTimer = setInterval(() => {
+        safePost({ type: "ping" });
+      }, 12000);
+
+      const onProgress = (message) => {
+        if (message) safePost({ type: "progress", message });
+      };
+
+      let runner;
+      if (req.action === "transcribeAudio") {
+        runner = handleTranscribeAudio(req, onProgress);
+      } else if (req.action === "translateText") {
+        runner = handleTranslateText(req);
+      } else {
+        clearKeepalive();
+        safePost({ type: "result", data: { success: false, error: "不支持的长连接操作" } });
+        return;
+      }
+
+      runner
+        .then((res) => {
+          clearKeepalive();
+          safePost({ type: "result", data: res });
+        })
+        .catch((err) => {
+          clearKeepalive();
+          safePost({ type: "result", data: { success: false, error: err?.message || String(err) } });
+        });
+    });
+  });
+}

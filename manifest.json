@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "智能截图助手 Pro",
-  "version": "2.3",
-  "description": "支持多平台一键截图、台词语音识别(Whisper)、OCR 文字识别与 AI 翻译，支持 VPN 中转容灾、三档重要度表格高亮、长视频防漏录与安全归档至 Google Drive / Sheets",
+  "version": "2.4",
+  "description": "多平台一键截图、Google Gemini / Groq 语音转台词、Gemini / NVIDIA / Groq AI 翻译与视觉 OCR 兜底、四平台互动抓取、三档高亮归档至 Google Drive / Sheets",
   "permissions": [
     "activeTab",
     "storage",
-    "tabCapture"
+    "tabCapture",
+    "alarms"
   ],
   "host_permissions": [
     "<all_urls>",
@@ -23,9 +24,15 @@
     "https://script.googleusercontent.com/*",
     "https://api.ocr.space/*",
     "https://api.groq.com/*",
+    "https://generativelanguage.googleapis.com/*",
+    "https://integrate.api.nvidia.com/*",
     "https://gateway.ai.cloudflare.com/*",
     "https://*.workers.dev/*",
-    "https://translate.googleapis.com/*"
+    "https://translate.googleapis.com/*",
+    "https://api.github.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'"

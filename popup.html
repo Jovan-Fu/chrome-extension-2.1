@@ -37,10 +37,34 @@
     .ocr-stats { display: flex; justify-content: space-between; font-size: 10px; color: #65676b; }
     .ocr-month { font-size: 10px; color: #8a8d91; margin-top: 2px; }
 
-    /* Groq VPN 通道卡片 */
-    .groq-card { background: #fff; border: 1px solid #dce5f4; border-radius: 10px; padding: 10px 12px; margin-top: 8px; }
-    .route-tip-box { font-size: 10.5px; background: #f4f8ff; border: 1px solid #d4e3fc; border-radius: 6px; padding: 7px 8px; color: #1c1e21; margin-top: 6px; line-height: 1.5; }
-    #test-groq-result { font-size: 11px; margin-top: 7px; display: none; padding: 7px 9px; border-radius: 6px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+    /* 智能 Key 池与折叠高级设置 */
+    .ai-card { background: #fff; border: 1px solid #dce5f4; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+    .pool-input { width: 100%; padding: 7px 9px; border: 1.5px solid #cbd5e1; border-radius: 7px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #fafcff; color: #1c1e21; resize: vertical; line-height: 1.45; }
+    .pool-input:focus { border-color: #1877f2; background: #fff; outline: none; }
+    .pool-summary { font-size: 11px; color: #4b5563; margin: 8px 0 6px 0; display: flex; justify-content: space-between; align-items: center; }
+    .pool-list { display: flex; flex-direction: column; gap: 5px; max-height: 190px; overflow-y: auto; }
+    .pool-empty { font-size: 11px; color: #8a8d91; background: #f8fafc; border: 1px dashed #d1d5db; border-radius: 7px; padding: 10px; text-align: center; line-height: 1.5; }
+    .pool-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; padding: 5px 8px; }
+    .pool-item-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .pool-badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+    .pool-badge.gemini { background: #e6f4ea; color: #137333; }
+    .pool-badge.nvidia { background: #ecf7df; color: #33691e; }
+    .pool-badge.groq   { background: #e7f0ff; color: #1877f2; }
+    .pool-badge.ocr    { background: #fff3e0; color: #b45309; }
+    .pool-key-info { min-width: 0; flex: 1; }
+    .pool-key-mask { font-size: 11px; font-family: monospace; color: #1e293b; font-weight: 600; }
+    .pool-key-note { font-size: 10px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pool-key-note.ok  { color: #137333; }
+    .pool-key-note.err { color: #d93025; }
+    .pool-del { border: none; background: transparent; color: #94a3b8; cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px; flex-shrink: 0; }
+    .pool-del:hover { color: #d93025; background: #fee2e2; }
+    .route-tip-box { font-size: 10.5px; background: #f4f8ff; border: 1px solid #d4e3fc; border-radius: 6px; padding: 7px 8px; color: #1c1e21; margin-top: 8px; line-height: 1.5; }
+    .adv-fold { background: #fff; border: 1px solid #e4e6eb; border-radius: 9px; padding: 8px 10px; margin-bottom: 8px; }
+    .adv-fold summary { cursor: pointer; font-size: 11.5px; font-weight: 600; color: #65676b; user-select: none; list-style: none; display: flex; justify-content: space-between; align-items: center; }
+    .adv-fold summary::-webkit-details-marker { display: none; }
+    .adv-fold summary::after { content: "▾ 展开"; font-size: 10px; color: #1877f2; font-weight: normal; }
+    .adv-fold[open] summary::after { content: "▴ 收起"; }
+    .adv-fold-body { margin-top: 10px; padding-top: 8px; border-top: 1px solid #f0f2f5; }
 
     .toggle-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
     .toggle-item { display: flex; align-items: center; justify-content: space-between; background: #fff; border: 1px solid #e4e6eb; border-radius: 8px; padding: 7px 9px; gap: 6px; }
@@ -76,6 +100,7 @@
     .btn-sm.green:hover { background: #1e9651; }
     .btn-sm.red { background: #fa3e3e; }
     .cache-row { display: flex; align-items: center; justify-content: space-between; background: #fff; border: 1px solid #e4e6eb; border-radius: 8px; padding: 7px 10px; margin-top: 8px; gap: 8px; }
+    .update-banner { background: #e6f4ea; border: 1px solid #81c995; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 11px; color: #137333; }
     #status-msg { font-size: 11px; text-align: center; font-weight: bold; margin-top: 6px; min-height: 16px; }
     .footer { font-size: 10px; text-align: center; color: #8a8d91; border-top: 1px solid #dddfe2; padding-top: 8px; margin-top: 10px; line-height: 1.6; }
   </style>
@@ -83,8 +108,19 @@
 <body>
   <h3>
     <span>📸 智能截图助手</span>
-    <span class="badge">Pro v2.3</span>
+    <span class="badge">Pro v2.4</span>
   </h3>
+
+  <div id="update-banner" class="update-banner" style="display:none;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+      <b id="update-banner-title">🎉 发现新版本</b>
+      <button type="button" id="update-dismiss-btn" style="background:none;border:none;color:#5f6368;cursor:pointer;font-size:11px;padding:0;">忽略此版</button>
+    </div>
+    <div id="update-banner-notes" style="font-size:10.5px;color:#1e4620;margin:4px 0 6px 0;white-space:pre-line;max-height:68px;overflow-y:auto;"></div>
+    <div style="display:flex;gap:6px;">
+      <button type="button" class="btn-sm green" id="update-download-btn" style="padding:5px;font-size:11px;">⬇️ 前往下载新版</button>
+    </div>
+  </div>
 
   <div class="tab-bar">
     <button class="tab-btn active" data-tab="config">⚙️ 配置</button>
@@ -157,91 +193,172 @@
         </div>
       </div>
     </div>
+
+    <!-- 自动更新（AI 模型库 + 插件 GitHub 版本） -->
+    <div class="section-title" style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;">
+      <span>🔄 自动更新（模型库 &amp; 插件版本）</span>
+      <span class="badge" id="update-status-badge" style="background:#e4e6eb;color:#65676b;font-size:10px;padding:2px 6px;">v2.4</span>
+    </div>
+    <div style="background:#fff;border:1px solid #e4e6eb;border-radius:8px;padding:9px 10px;margin-top:6px;">
+      <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#1c1e21;margin-bottom:8px;cursor:pointer;">
+        <input type="checkbox" id="opt-auto-update" checked style="accent-color:#1877f2;">
+        <span>每 12 小时自动同步最新 Gemini 模型 &amp; 检查插件新版</span>
+      </label>
+      <div class="form-group" style="margin-bottom:6px;">
+        <label>GitHub 更新仓库（已内置默认仓库，自动检测新版并随导出同步）</label>
+        <input type="text" id="update-repo" class="form-control" value="Jovan-Fu/chrome-extension-2.1" placeholder="默认：Jovan-Fu/chrome-extension-2.1" autocomplete="off" spellcheck="false">
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+        <span id="update-check-info" style="font-size:10.5px;color:#65676b;flex:1;line-height:1.4;">默认监测 Jovan-Fu/chrome-extension-2.1 最新版本</span>
+        <button type="button" class="btn-copy" id="check-update-btn">🔄 立即检查</button>
+      </div>
+    </div>
   </div>
 
-  <!-- OCR 与 Groq 配置 -->
+  <!-- 极简智能 AI Key 池 -->
   <div class="tab-panel" id="tab-ocr">
 
-    <div class="form-group">
-      <label>OCR.Space API Key（识别图片文字）</label>
-      <div class="input-eye">
-        <input type="password" id="vision-key" class="form-control" placeholder="留空自动用公共Key，或填入专属Key" autocomplete="off" spellcheck="false">
-        <button class="eye-btn" id="eye-btn" type="button" title="显示/隐藏">👁️</button>
+    <div class="ai-card">
+      <div class="section-title" style="margin-top:0;">🪄 智能 AI Key 池（丢进去就用，自动识别类型）</div>
+      <div class="tip" style="margin-top:0;margin-bottom:7px;">
+        支持直接粘贴 1 个或多个 Key（换行/逗号/空格分隔均可）：<br>
+        <code>AIza...</code> 🟢 Google Gemini（推荐）· <code>nvapi-...</code> 💚 NVIDIA · <code>gsk_...</code> ⚡ Groq · <code>K8...</code> 📷 OCR.Space
       </div>
-      <div class="tip">
-        留空自动使用公共测试 Key（<b>helloworld</b>）即可体验；高频使用时推荐到 <b>ocr.space/ocrapi/freekey</b> 免费注册个人 Key（每月 25,000 次，更稳不易 429）。
-      </div>
-    </div>
-
-    <div class="form-group">
-      <label>OCR 免费额度上限（次/月）</label>
-      <input type="number" id="ocr-limit" class="form-control" placeholder="25000" min="1" max="999999" value="25000">
-    </div>
-
-    <!-- 用量卡片 -->
-    <div class="ocr-card">
-      <div class="ocr-card-top">
-        <span class="ocr-title">📊 本月 OCR 使用情况</span>
-        <button class="ocr-reset" id="ocr-reset-btn" type="button">重置计数</button>
-      </div>
-      <div class="ocr-bar-bg">
-        <div class="ocr-bar-fill" id="ocr-bar" style="width:0%"></div>
-      </div>
-      <div class="ocr-stats">
-        <span id="ocr-used-text">已用 0 次</span>
-        <span id="ocr-remain-text">剩余 25000 次</span>
-      </div>
-      <div class="ocr-month" id="ocr-month-text"></div>
-    </div>
-
-    <!-- Groq AI 与 VPN 中转卡片 -->
-    <div class="groq-card">
-      <div class="section-title" style="margin-top:0;">🎙️ Groq AI 与 VPN 中转设置</div>
-
-      <div class="form-group">
-        <label>Groq API Key（语音转台词 + AI 翻译）</label>
-        <div class="input-eye">
-          <input type="password" id="groq-key" class="form-control" placeholder="gsk_..." autocomplete="off" spellcheck="false">
-          <button class="eye-btn" id="groq-eye-btn" type="button" title="显示/隐藏">👁️</button>
-        </div>
+      <textarea id="key-pool-input" class="pool-input" rows="3" placeholder="把任意 Key 粘到这里，点下方「加入池子」即可（同平台放多个自动轮询防 429）..." autocomplete="off" spellcheck="false"></textarea>
+      <div class="btn-row" style="margin-top:6px;">
+        <button class="btn-sm" id="add-pool-keys-btn" type="button" style="flex:1.4;">➕ 自动识别并加入池子</button>
+        <button class="btn-sm green" id="test-pool-btn" type="button" style="flex:1;">⚡ 一键体检</button>
+        <button class="btn-sm sec" id="clear-pool-btn" type="button" style="flex:0.55;">清空</button>
       </div>
 
-      <div class="form-group">
-        <label>🛣️ Groq 网络通道（解决 NordVPN 等 VPN 403 拦截）</label>
-        <select id="groq-route-mode" class="form-control">
-          <option value="auto">🔄 自动容灾（优先直连/自定义 → 被拦截自动切 GAS 中转）</option>
-          <option value="gas">☁️ 仅 GAS 后端中转（推荐 VPN 用户，零额外注册）</option>
-          <option value="custom">⚡ 仅自定义中转（Cloudflare AI Gateway / Worker）</option>
-          <option value="direct">🌐 仅直连 api.groq.com</option>
-        </select>
+      <div class="pool-summary">
+        <span id="pool-summary-text">当前池内：0 个 Key</span>
       </div>
-
-      <div class="form-group" id="groq-custom-url-group">
-        <label>自定义 Groq 接口地址（必须为公网 https://，可选）</label>
-        <input type="text" id="groq-base-url" class="form-control" placeholder="如 https://gateway.ai.cloudflare.com/v1/账号/网关/groq/openai/v1" autocomplete="off" spellcheck="false">
-        <div class="tip">支持 Cloudflare AI Gateway 或自建 Worker（<code>https://xxx.workers.dev</code>）。禁止明文 <code>http://</code> 与本机/内网地址。</div>
-        <div id="custom-origin-perm-row" style="display:none;margin-top:6px;">
-          <button class="btn-sm sec" id="grant-custom-origin-btn" type="button" style="width:100%;font-size:11px;">🔓 授权此自定义中转域名的访问权限</button>
-        </div>
-      </div>
-
-      <div class="form-group" id="groq-proxy-token-group">
-        <label>中转访问令牌（可选：CF-AIG Token 或自定义 Worker PROXY_TOKEN）</label>
-        <div class="input-eye">
-          <input type="password" id="groq-proxy-token" class="form-control" placeholder="未设中转口令可留空" autocomplete="off" spellcheck="false">
-          <button class="eye-btn" id="groq-token-eye-btn" type="button" title="显示/隐藏">👁️</button>
-        </div>
-      </div>
-
-      <div style="display:flex;gap:6px;margin-top:6px;">
-        <button class="btn-sm" id="test-groq-btn" style="flex:1;font-size:11.5px;padding:7px;" type="button">⚡ 一键测试 Groq 通道与 Key</button>
-      </div>
-      <div id="test-groq-result"></div>
+      <div id="key-pool-list" class="pool-list"></div>
 
       <div class="route-tip-box">
-        💡 <b>VPN 用户最省事用法：</b>将新版 <code>apps_script.gs</code> 更新部署到 Google Apps Script 并在「⚙️ 配置」填好链接，通道保持「<b>自动容灾</b>」或「<b>仅 GAS 后端中转</b>」即可，开着全局 NordVPN 也能稳定识别！
+        🤖 <b>全部容错默认开启，无需手动调参：</b><br>
+        • <b>语音识别</b>：优先池内 Google Gemini（小语种一步出原文+中文）→ 备选 Groq Whisper；<br>
+        • <b>中文翻译</b>：自动 Gemini → NVIDIA → Groq → 免费谷歌（防吞字自动重翻）；<br>
+        • <b>图片 OCR</b>：默认关闭（需要时开启），优先 OCR.Space，失败自动用 Gemini 视觉兜底；<br>
+        • <b>防限流 &amp; VPN</b>：同平台多 Key 遇 429 自动轮询，VPN 遇阻自动切 GAS 后端中转。
       </div>
     </div>
+
+    <!-- 折叠高级微调（99% 普通用户无需点开） -->
+    <details class="adv-fold">
+      <summary>⚙️ 高级设置（模型微调 / 中转覆盖 / OCR 额度，一般无需点开）</summary>
+      <div class="adv-fold-body">
+        <div class="form-group">
+          <label>🎙️ 语音识别引擎策略</label>
+          <select id="ai-speech-provider" class="form-control">
+            <option value="auto" selected>🔄 自动（优先 Google Gemini → 备选 Groq，推荐）</option>
+            <option value="gemini">🟢 仅 Google Gemini</option>
+            <option value="groq">⚡ 仅 Groq Whisper</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>🌐 中文翻译引擎策略</label>
+          <select id="ai-translate-provider" class="form-control">
+            <option value="auto" selected>🔄 自动（Gemini → NVIDIA → Groq → 免费谷歌，推荐）</option>
+            <option value="gemini">🟢 优先 Google Gemini</option>
+            <option value="nvidia">💚 优先 NVIDIA NIM</option>
+            <option value="groq">⚡ 优先 Groq</option>
+            <option value="google">🆓 仅 Google 免费翻译</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:3px;">
+            <label style="margin-bottom:0;">🟢 Gemini 模型（默认自动优先 3.x Flash-Lite 极速档）</label>
+            <button type="button" class="ocr-reset" id="sync-gemini-models-btn">🔄 同步最新模型</button>
+          </div>
+          <select id="gemini-model" class="form-control">
+            <option value="auto" selected>✨ 自动优先极速 Flash-Lite（推荐）</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（最新极速推荐 · MINIMAL）</option>
+            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（稳定极速 Lite · MINIMAL）</option>
+            <option value="gemini-flash-lite-latest">gemini-flash-lite-latest（最新 Lite 别名 · MINIMAL）</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash（标准旗舰 · LOW）</option>
+            <option value="gemini-3.5-flash">gemini-3.5-flash（标准版 · LOW）</option>
+            <option value="gemini-flash-latest">gemini-flash-latest（最新标准别名 · LOW）</option>
+          </select>
+          <div class="tip" id="gemini-models-sync-tip">每 12 小时自动从 Google 同步最新在役模型，自动屏蔽下架旧代。</div>
+        </div>
+        <div class="form-group">
+          <label>💚 NVIDIA 翻译模型</label>
+          <select id="nvidia-model" class="form-control">
+            <option value="meta/llama-3.3-70b-instruct" selected>meta/llama-3.3-70b-instruct（推荐）</option>
+            <option value="qwen/qwen2.5-72b-instruct">qwen/qwen2.5-72b-instruct（中文佳）</option>
+            <option value="deepseek-ai/deepseek-v3.2">deepseek-ai/deepseek-v3.2</option>
+            <option value="google/gemma-3-27b-it">google/gemma-3-27b-it</option>
+            <option value="mistralai/mistral-large-2-instruct">mistralai/mistral-large-2-instruct</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>⚡ 备选 Groq Whisper 模型（仅使用 Groq 语音时生效）</label>
+          <select id="opt-speech-model" class="form-control">
+            <option value="whisper-large-v3" selected>Whisper Large v3（高精度，推荐）</option>
+            <option value="whisper-large-v3-turbo">Whisper Large v3 Turbo（极速）</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>🛣️ Gemini / NVIDIA / Groq 网络容灾通道</label>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;">
+            <select id="gemini-route-mode" class="form-control" title="Gemini 通道">
+              <option value="auto" selected>Gemini: 自动</option>
+              <option value="gas">Gemini: GAS</option>
+              <option value="direct">Gemini: 直连</option>
+            </select>
+            <select id="nvidia-route-mode" class="form-control" title="NVIDIA 通道">
+              <option value="auto" selected>NVIDIA: 自动</option>
+              <option value="gas">NVIDIA: GAS</option>
+              <option value="direct">NVIDIA: 直连</option>
+            </select>
+            <select id="groq-route-mode" class="form-control" title="Groq 通道">
+              <option value="auto" selected>Groq: 自动</option>
+              <option value="gas">Groq: GAS</option>
+              <option value="custom">Groq: 自定义</option>
+              <option value="direct">Groq: 直连</option>
+            </select>
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#1c1e21;margin-bottom:8px;cursor:pointer;">
+          <input type="checkbox" id="opt-gemini-ocr-fallback" checked style="accent-color:#137333;">
+          <span>🔍 OCR.Space 不可用/429 时自动用 Google Gemini 视觉兜底</span>
+        </label>
+
+        <div class="form-group" id="groq-custom-url-group">
+          <label>自定义 Groq 中转地址（可选，如 Cloudflare AI Gateway / Worker）</label>
+          <input type="text" id="groq-base-url" class="form-control" placeholder="https://gateway.ai.cloudflare.com/..." autocomplete="off" spellcheck="false">
+          <div id="custom-origin-perm-row" style="display:none;margin-top:6px;">
+            <button class="btn-sm sec" id="grant-custom-origin-btn" type="button" style="width:100%;font-size:11px;">🔓 授权此自定义中转域名的访问权限</button>
+          </div>
+        </div>
+        <div class="form-group" id="groq-proxy-token-group">
+          <label>自定义中转访问令牌（可选）</label>
+          <div class="input-eye">
+            <input type="password" id="groq-proxy-token" class="form-control" placeholder="未设中转口令可留空" autocomplete="off" spellcheck="false">
+            <button class="eye-btn" id="groq-token-eye-btn" type="button" title="显示/隐藏">👁️</button>
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-top:8px;">
+          <label>OCR.Space 月免费额度上限（次/月）</label>
+          <input type="number" id="ocr-limit" class="form-control" placeholder="25000" min="1" max="999999" value="25000">
+        </div>
+        <div class="ocr-card-top">
+          <span class="ocr-title">📊 本月 OCR.Space 用量</span>
+          <button class="ocr-reset" id="ocr-reset-btn" type="button">重置计数</button>
+        </div>
+        <div class="ocr-bar-bg">
+          <div class="ocr-bar-fill" id="ocr-bar" style="width:0%"></div>
+        </div>
+        <div class="ocr-stats">
+          <span id="ocr-used-text">已用 0 次</span>
+          <span id="ocr-remain-text">剩余 25000 次</span>
+        </div>
+        <div class="ocr-month" id="ocr-month-text"></div>
+      </div>
+    </details>
   </div>
 
   <!-- 功能选项 -->
@@ -252,7 +369,10 @@
       <div class="toggle-item"><span class="toggle-label">📂 打开位置</span><label class="toggle-switch"><input type="checkbox" id="opt-folder" checked><span class="toggle-slider"></span></label></div>
       <div class="toggle-item"><span class="toggle-label">📝 备注栏</span><label class="toggle-switch"><input type="checkbox" id="opt-notes" checked><span class="toggle-slider"></span></label></div>
       <div class="toggle-item"><span class="toggle-label">🔗 来源链接</span><label class="toggle-switch"><input type="checkbox" id="opt-url" checked><span class="toggle-slider"></span></label></div>
+      <div class="toggle-item"><span class="toggle-label">📊 互动写入备注</span><label class="toggle-switch"><input type="checkbox" id="opt-metrics-notes" checked><span class="toggle-slider"></span></label></div>
+      <div class="toggle-item"><span class="toggle-label">📊 互动独立一行</span><label class="toggle-switch"><input type="checkbox" id="opt-metrics-row"><span class="toggle-slider"></span></label></div>
     </div>
+    <div class="tip">支持自动抓取 FB / YouTube / TikTok / IG 的播放、点赞、留言、转发，两个开关可单独或同时开启：「互动写入备注」零改动兼容现有表格（需开启备注栏）；开启「互动独立一行」需更新部署新版 <code>apps_script.gs</code>。</div>
 
     <div class="section-title" style="margin-top:12px;">📐 排列方向</div>
     <div class="layout-selector">
@@ -274,17 +394,26 @@
         <label class="toggle-switch"><input type="checkbox" id="opt-cat-date" checked><span class="toggle-slider"></span></label>
       </div>
       <div class="toggle-item">
-        <span class="toggle-label">🔍 默认自动 OCR</span>
-        <label class="toggle-switch"><input type="checkbox" id="opt-ocr-auto" checked><span class="toggle-slider"></span></label>
+        <span class="toggle-label">🔍 自动识别图片文字 (OCR)</span>
+        <label class="toggle-switch"><input type="checkbox" id="opt-ocr-auto"><span class="toggle-slider"></span></label>
       </div>
       <div class="toggle-item" style="grid-column: 1 / -1;">
         <span class="toggle-label">🛡️ 连截模式暂停自动 OCR（快速连截防 429）</span>
         <label class="toggle-switch"><input type="checkbox" id="opt-ocr-skip-cont" checked><span class="toggle-slider"></span></label>
       </div>
     </div>
-    <div class="tip">已内置后台串行排队、600ms 防抖、同图缓存与 429 自动重试；开启「连截暂停自动 OCR」后，快速连续截图时按需手动勾选识别，更稳更快。</div>
+    <div class="tip">图片识字（OCR）<b>默认关闭</b>，谁需要谁开启（或在截图弹窗按需手动勾选）；默认先用 OCR.Space，不可用时自动切池内 Google Gemini 兜底。</div>
 
-    <div class="section-title" style="margin-top:12px;">🎙️ 语音提取时长上限（长视频防漏）</div>
+    <div class="section-title" style="margin-top:12px;">🎙️ 语音与 0 秒字幕直抓</div>
+    <div class="toggle-grid">
+      <div class="toggle-item" style="grid-column: 1 / -1;">
+        <span class="toggle-label">⚡ 优先 0 秒直抓官方字幕（YouTube / TikTok / FB / IG）</span>
+        <label class="toggle-switch"><input type="checkbox" id="opt-instant-subtitles" checked><span class="toggle-slider"></span></label>
+      </div>
+    </div>
+    <div class="tip" style="margin-bottom:8px;">开启后，遇到有官方/自动字幕的视频（YouTube / TikTok / Facebook / Instagram）<b>0 秒直接秒抓台词并翻译</b>，不用等视频播完；无字幕轨的视频自动无缝切换录音 + Gemini <b>Flash-Lite</b> 极速听写。</div>
+
+    <div class="section-title" style="margin-top:8px;">⏱️ 语音提取时长上限（无字幕录音时生效）</div>
     <div class="form-group" style="margin-bottom:6px;">
       <select id="opt-speech-duration" class="form-control" style="font-size:12px;padding:6px;">
         <option value="0" selected>完整视频（自动播完停止，上限 30 分钟，推荐）</option>
@@ -301,11 +430,12 @@
     <div class="form-group" style="margin-bottom:6px;">
       <select id="opt-speech-speed" class="form-control" style="font-size:12px;padding:6px;">
         <option value="1">1.0x 原速（最高识别精度，适合极快语速）</option>
-        <option value="1.5" selected>1.5x 均衡加速（推荐，精度与速度兼顾）</option>
-        <option value="2">2.0x 极速（耗时减半）</option>
+        <option value="1.5">1.5x 均衡加速</option>
+        <option value="2" selected>2.0x 极速（默认推荐，耗时减半）</option>
+        <option value="3">3.0x 极限加速（耗时减至 1/3，适合语速平稳/长视频）</option>
       </select>
     </div>
-    <div class="tip">视频缓冲/暂停时自动暂停计时不漏录；长视频自动分段转写并分块翻译。</div>
+    <div class="tip">语音识别自动优先使用 Key 池中的 <b>Google Gemini</b>（马达加斯加语等小语种一步出原文与译文），仅填 Groq Key 时自动使用 Groq Whisper；录制自动保音防幻觉、切视频防串台。</div>
 
     <div class="cache-row">
       <span id="stt-cache-info" style="font-size:11px;color:#4b4f56;">🧹 本地台词缓存：0 条（7 天自动过期）</span>
@@ -330,7 +460,11 @@
   <!-- 导出配置 -->
   <div class="tab-panel" id="tab-export">
     <div class="section-title">📤 导出配置（分享给好友 / 同事）</div>
-    <div class="tip" style="margin-bottom:6px;">导出配置 JSON 发给同事粘贴即可一键同步环境。<br>说明：<b>OCR Key、Groq Key 与中转令牌不会包含在导出中</b>，需各自填写。</div>
+    <div class="tip" style="margin-bottom:6px;">默认仅导出表格/网盘/分类/功能选项（<b>不含个人 Key</b>，可放心发给同事）；自己多浏览器同步时可按需勾选下方选项。</div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#1c1e21;margin-bottom:6px;cursor:pointer;">
+      <input type="checkbox" id="export-include-keys" style="accent-color:#137333;">
+      <span>同时包含已保存的 AI Key 池（仅限自己跨浏览器迁移，发同事请勿勾选）</span>
+    </label>
     <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#4b4f56;margin-bottom:8px;cursor:pointer;">
       <input type="checkbox" id="export-include-sa" style="accent-color:#1877f2;">
       <span>同时包含已绑定的 GCP 服务账号 JSON（用于团队同步受限文档权限）</span>

@@ -1,5 +1,5 @@
 // ============================================================
-//  智能截图助手 Pro v2.3 — Google Apps Script
+//  智能截图助手 Pro v2.4 — Google Apps Script
 //
 //  部署方式：Extensions → Apps Script → 粘贴代码 → 部署为 Web 应用
 //  执行身份：以我自己身份执行
@@ -8,8 +8,8 @@
 //  核心特性：
 //  1. 开箱即用：无需配置额外访问令牌；网盘截图默认凭链接可见，表格直接显示高清缩略图。
 //  2. 支持受限文档：配合插件「⚙️ 配置」导入的高低配 GCP 服务账号 JSON，自动打通受限表格/网盘读写。
-//  3. 内置 Groq 后端中转（groqTest / groqChat / groqTranscribe），解决全局 VPN 触发 403。
-//  4. 实时扫描表格真实可见日期/分类（修复手动改日期写回旧行）+ 三档重要度底色高亮（一般不串色）。
+//  3. 内置三引擎后端中转（Google Gemini / NVIDIA NIM / Groq），解决全局 VPN 403 与地区限制。
+//  4. 实时扫描表格真实可见日期/分类 + 互动独立行/列 + 三档重要度底色高亮（一般不串色）。
 // ============================================================
 
 var GROQ_RELAY_UA_ = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -30,6 +30,30 @@ var ALLOWED_GROQ_WHISPER_MODELS_ = {
   "whisper-large-v3": true,
   "distil-whisper-large-v3-en": true
 };
+
+var ALLOWED_NVIDIA_MODELS_ = {
+  "meta/llama-3.3-70b-instruct": true,
+  "qwen/qwen2.5-72b-instruct": true,
+  "deepseek-ai/deepseek-v3.2": true,
+  "google/gemma-3-27b-it": true,
+  "mistralai/mistral-large-2-instruct": true
+};
+
+var ALLOWED_GEMINI_INLINE_MIMES_ = {
+  "audio/webm": true,
+  "audio/ogg": true,
+  "audio/mp4": true,
+  "audio/mpeg": true,
+  "audio/wav": true,
+  "audio/aac": true,
+  "audio/flac": true,
+  "image/jpeg": true,
+  "image/png": true,
+  "image/webp": true
+};
+
+var MAX_GEMINI_INLINE_B64_CHARS_ = 28 * 1024 * 1024;
+var MAX_GEMINI_TEXT_CHARS_       = 60000;
 
 var ALLOWED_AUDIO_MIMES_ = {
   "audio/webm": "webm",
@@ -61,7 +85,7 @@ function doPost(e) {
 
     var action = (data.action && typeof data.action === "string") ? data.action.trim() : "upload";
 
-    // ── Groq 后端中转路由（解决桌面 VPN 下 Groq 403 拦截）──────────
+    // ── 三引擎 AI 后端中转路由（解决桌面 VPN 403 封控与地区限制）──────
     if (action === "groqTest") {
       return handleGroqTestRelay_(data);
     }
@@ -70,6 +94,18 @@ function doPost(e) {
     }
     if (action === "groqTranscribe") {
       return handleGroqTranscribeRelay_(data);
+    }
+    if (action === "geminiTest") {
+      return handleGeminiTestRelay_(data);
+    }
+    if (action === "geminiGenerate") {
+      return handleGeminiGenerateRelay_(data);
+    }
+    if (action === "nvidiaTest") {
+      return handleNvidiaTestRelay_(data);
+    }
+    if (action === "nvidiaChat") {
+      return handleNvidiaChatRelay_(data);
     }
     if (action !== "upload") {
       return jsonOutput_({ status: "error", ok: false, httpCode: 400, message: "不支持的操作类型" });
@@ -115,10 +151,12 @@ function doPost(e) {
     var importance = normalizeImportance_(data.importance);
 
     // 字段开关
-    var optDownload = (data.optDownload !== false);
-    var optFolder   = (data.optFolder   !== false);
-    var optNotes    = (data.optNotes    !== false);
-    var optUrl      = (data.optUrl      !== false);
+    var optDownload   = (data.optDownload !== false);
+    var optFolder     = (data.optFolder   !== false);
+    var optNotes      = (data.optNotes    !== false);
+    var optUrl        = (data.optUrl      !== false);
+    var optMetricsRow = (data.optMetricsRow === true);
+    var metricsText   = (data.metricsText != null) ? sanitizePlainCellText_(String(data.metricsText).trim().slice(0, 300)) : "";
 
     // 排列模式
     var layoutMode  = (data.layoutMode === "vertical") ? "vertical" : "horizontal";
@@ -145,18 +183,57 @@ function doPost(e) {
     var videoFolderId = "";
     var timestamp = Utilities.formatDate(new Date(), "GMT+8", "HH-mm-ss");
     var fileName  = platform + "_截图_" + timestamp + ".jpg";
+    var folderResourceKey = extractResourceKey_(data.folderId);
+    var activeDeployerEmail = "";
+    try { activeDeployerEmail = Session.getEffectiveUser().getEmail() || ""; } catch (errEmail) {}
 
     var rootFolder = null;
+    var driveAppErrMsg = "";
     try {
-      rootFolder = DriveApp.getFolderById(parentFolderId);
-    } catch (err) {
-      if (!saToken) {
-        console.error("无法打开网盘文件夹: " + err.message);
-        return jsonOutput_({
-          status: "error",
-          message: "无法打开目标网盘文件夹。若为受限网盘，请在插件「⚙️ 配置」导入 GCP 服务账号 JSON 并在网盘添加该服务账号邮箱为编辑器"
-        });
+      if (folderResourceKey && typeof DriveApp.getFolderByIdAndResourceKey === "function") {
+        rootFolder = DriveApp.getFolderByIdAndResourceKey(parentFolderId, folderResourceKey);
+      } else {
+        rootFolder = DriveApp.getFolderById(parentFolderId);
       }
+    } catch (err) {
+      driveAppErrMsg = (err && err.message) ? err.message : String(err);
+      console.warn("DriveApp 打开文件夹异常: " + driveAppErrMsg);
+    }
+
+    // 若 DriveApp 打开失败且未配置服务账号，尝试用 GAS 自身 OAuth Token 走 Drive API v3（支持共享云端硬盘与 resourceKey）
+    var restToken = saToken;
+    var restCheckErr = "";
+    if (!rootFolder && !restToken) {
+      try {
+        var scriptToken = ScriptApp.getOAuthToken();
+        if (scriptToken) {
+          var probe = probeDriveFolderWithToken_(parentFolderId, scriptToken, folderResourceKey);
+          if (probe.ok) {
+            if (probe.mimeType && probe.mimeType !== "application/vnd.google-apps.folder") {
+              return jsonOutput_({
+                status: "error",
+                message: "网盘链接填错了：提取到的 ID(" + parentFolderId + ") 实际是一个文件/表格而非文件夹，请粘贴 Google Drive 文件夹链接"
+              });
+            }
+            restToken = scriptToken;
+          } else {
+            restCheckErr = probe.error || "";
+          }
+        }
+      } catch (probeErr) {
+        restCheckErr = (probeErr && probeErr.message) ? probeErr.message : String(probeErr);
+      }
+    }
+
+    if (!rootFolder && !restToken) {
+      var detail = driveAppErrMsg || restCheckErr || "未知错误";
+      console.error(
+        "无法打开目标网盘文件夹 (ID: " + parentFolderId + ", deployer: " + (activeDeployerEmail || "unknown") + "): " + detail
+      );
+      return jsonOutput_({
+        status: "error",
+        message: "无法打开目标网盘文件夹，请确认网盘链接正确且已将 GAS 部署账号（或导入的 GCP 服务账号）添加为「共享 → 编辑器」"
+      });
     }
 
     if (rootFolder) {
@@ -179,10 +256,10 @@ function doPost(e) {
         console.warn("分享权限设置提示: " + errShare.message);
       }
     } else {
-      // 受限模式：通过服务账号 Token 经由 REST API 上传并开放图片链接预览
-      var dateFolderId = getOrCreateFolderWithToken_(parentFolderId, dateStr, saToken);
-      videoFolderId    = getOrCreateFolderWithToken_(dateFolderId, folderName, saToken);
-      fileId           = uploadFileWithToken_(videoFolderId, decodedImg, fileName, saToken);
+      // REST API v3 路径（GCP 服务账号受限模式 或 GAS OAuth 共享云端硬盘兜底）
+      var dateFolderId = getOrCreateFolderWithToken_(parentFolderId, dateStr, restToken);
+      videoFolderId    = getOrCreateFolderWithToken_(dateFolderId, folderName, restToken);
+      fileId           = uploadFileWithToken_(videoFolderId, decodedImg, fileName, restToken);
     }
 
     var safeFileId       = extractId(fileId);
@@ -203,13 +280,14 @@ function doPost(e) {
       try {
         ss = SpreadsheetApp.openById(sheetId);
       } catch (err) {
-        console.error("无法打开谷歌表格: " + err.message);
-        var hint = (sa && sa.client_email)
-          ? "。请确保在受限表格「共享」中已将服务账号邮箱「" + sa.client_email + "」添加为「编辑器」"
-          : "。若为受限表格，请在插件「⚙️ 配置」导入 GCP 服务账号 JSON 并在表格添加协作者";
+        var ssErr = (err && err.message) ? err.message : String(err);
+        console.error(
+          "无法打开谷歌表格 (ID: " + sheetId + ", deployer: " + (activeDeployerEmail || "unknown") +
+          ", sa: " + (sa && sa.client_email ? sa.client_email : "none") + "): " + ssErr
+        );
         return jsonOutput_({
           status: "error",
-          message: "无法打开目标谷歌表格" + hint
+          message: "无法打开目标谷歌表格，请确认表格链接正确且已将 GAS 部署账号（或导入的 GCP 服务账号）添加为「共享 → 编辑器」"
         });
       }
 
@@ -234,10 +312,10 @@ function doPost(e) {
       // 3. 路由写入
       if (layoutMode === "vertical") {
         writeVertical(sheet, category, dateStr, videoUrl, imageUrlForSheet,
-                      downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance);
+                      downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText);
       } else {
         writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
-                        downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance);
+                        downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText);
       }
     } finally {
       if (hasLock) {
@@ -245,7 +323,7 @@ function doPost(e) {
       }
     }
 
-    return jsonOutput_({ status: "success", message: "上传成功", version: "2.3" });
+    return jsonOutput_({ status: "success", message: "上传成功", version: "2.4" });
 
   } catch (error) {
     console.error("doPost 未捕获异常: " + (error && error.stack ? error.stack : String(error)));
@@ -395,7 +473,7 @@ function handleGroqTranscribeRelay_(data) {
   var mimeType = ALLOWED_AUDIO_MIMES_[rawMime] ? rawMime : "audio/webm";
   var ext = ALLOWED_AUDIO_MIMES_[mimeType];
 
-  var model = (data.model && typeof data.model === "string") ? data.model.trim() : "whisper-large-v3-turbo";
+  var model = (data.model && typeof data.model === "string") ? data.model.trim() : "whisper-large-v3";
   if (!ALLOWED_GROQ_WHISPER_MODELS_[model]) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "不允许的 Whisper 模型" });
   }
@@ -428,6 +506,206 @@ function handleGroqTranscribeRelay_(data) {
   return buildGroqRelayResponse_(resp);
 }
 
+// ============================================================
+//  Google Gemini & NVIDIA NIM 后端中转（解决 VPN 封控与地区限制）
+// ============================================================
+
+function handleGeminiTestRelay_(data) {
+  var geminiKey = (data && typeof data.geminiKey === "string") ? data.geminiKey.trim() : "";
+  if (!geminiKey) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 geminiKey" });
+  }
+  var resp = UrlFetchApp.fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", {
+    method: "get",
+    headers: {
+      "x-goog-api-key": geminiKey,
+      "Accept": "application/json"
+    },
+    muteHttpExceptions: true
+  });
+  return buildGroqRelayResponse_(resp);
+}
+
+function handleGeminiGenerateRelay_(data) {
+  var geminiKey = (data && typeof data.geminiKey === "string") ? data.geminiKey.trim() : "";
+  if (!geminiKey) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 geminiKey" });
+  }
+  var rawModel = (data && typeof data.model === "string") ? data.model.trim() : "";
+  rawModel = rawModel.replace(/^models\//i, "");
+  if (!/^gemini-[a-zA-Z0-9._-]{1,73}$/i.test(rawModel) || rawModel.indexOf("..") !== -1) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "不支持的 Gemini 模型名称" });
+  }
+  var payload = (data && data.payload && typeof data.payload === "object" && !Array.isArray(data.payload))
+    ? data.payload
+    : null;
+  if (!payload || !Array.isArray(payload.contents) || payload.contents.length === 0 || payload.contents.length > 4) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "Gemini 请求内容无效" });
+  }
+
+  // 严格按白名单重构 Gemini 请求体（禁止透传 tools / codeExecution 等任意字段）
+  var cleanContents = [];
+  var totalTextChars = 0;
+  var totalInlineChars = 0;
+  for (var i = 0; i < payload.contents.length; i++) {
+    var turn = payload.contents[i];
+    if (!turn || typeof turn !== "object" || !Array.isArray(turn.parts) || turn.parts.length === 0 || turn.parts.length > 8) {
+      return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "Gemini 消息片段结构无效" });
+    }
+    var role = (turn.role === "model") ? "model" : "user";
+    var cleanParts = [];
+    for (var j = 0; j < turn.parts.length; j++) {
+      var part = turn.parts[j];
+      if (!part || typeof part !== "object") continue;
+      if (typeof part.text === "string") {
+        totalTextChars += part.text.length;
+        if (totalTextChars > MAX_GEMINI_TEXT_CHARS_) {
+          return jsonOutput_({ status: "error", httpCode: 413, ok: false, message: "Gemini 文本内容超过长度上限" });
+        }
+        cleanParts.push({ text: part.text });
+      } else if (part.inlineData && typeof part.inlineData === "object") {
+        var mime = String(part.inlineData.mimeType || "").trim().toLowerCase();
+        var b64  = typeof part.inlineData.data === "string" ? part.inlineData.data.trim() : "";
+        if (!ALLOWED_GEMINI_INLINE_MIMES_[mime] || !b64) {
+          return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "Gemini 内联媒体类型不受支持" });
+        }
+        totalInlineChars += b64.length;
+        if (totalInlineChars > MAX_GEMINI_INLINE_B64_CHARS_) {
+          return jsonOutput_({ status: "error", httpCode: 413, ok: false, message: "Gemini 媒体体积超过上限" });
+        }
+        cleanParts.push({ inlineData: { mimeType: mime, data: b64 } });
+      }
+    }
+    if (cleanParts.length === 0) {
+      return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "Gemini 消息片段为空" });
+    }
+    cleanContents.push({ role: role, parts: cleanParts });
+  }
+
+  var cleanPayload = { contents: cleanContents };
+  if (payload.generationConfig && typeof payload.generationConfig === "object" && !Array.isArray(payload.generationConfig)) {
+    var gc = payload.generationConfig;
+    var cleanGc = {};
+    if (gc.temperature !== undefined) {
+      var gTemp = Number(gc.temperature);
+      if (!isNaN(gTemp) && gTemp >= 0 && gTemp <= 2) cleanGc.temperature = gTemp;
+    }
+    if (gc.maxOutputTokens !== undefined) {
+      var gMax = parseInt(gc.maxOutputTokens, 10);
+      if (!isNaN(gMax) && gMax >= 1) cleanGc.maxOutputTokens = Math.min(gMax, 8192);
+    }
+    if (gc.responseMimeType === "application/json" || gc.responseMimeType === "text/plain") {
+      cleanGc.responseMimeType = gc.responseMimeType;
+    }
+    if (gc.thinkingConfig && typeof gc.thinkingConfig === "object" && !Array.isArray(gc.thinkingConfig)) {
+      var cleanTc = {};
+      if (gc.thinkingConfig.thinkingLevel === "LOW" || gc.thinkingConfig.thinkingLevel === "MEDIUM" || gc.thinkingConfig.thinkingLevel === "HIGH" || gc.thinkingConfig.thinkingLevel === "MINIMAL") {
+        cleanTc.thinkingLevel = gc.thinkingConfig.thinkingLevel;
+      }
+      if (gc.thinkingConfig.thinkingBudget !== undefined) {
+        var gBudget = parseInt(gc.thinkingConfig.thinkingBudget, 10);
+        if (!isNaN(gBudget) && gBudget >= 0 && gBudget <= 24576) {
+          cleanTc.thinkingBudget = gBudget;
+        }
+      }
+      if (Object.keys(cleanTc).length > 0) {
+        cleanGc.thinkingConfig = cleanTc;
+      }
+    }
+    if (Object.keys(cleanGc).length > 0) {
+      cleanPayload.generationConfig = cleanGc;
+    }
+  }
+
+  var url = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(rawModel) + ":generateContent";
+  var resp = UrlFetchApp.fetch(url, {
+    method: "post",
+    contentType: "application/json",
+    headers: {
+      "x-goog-api-key": geminiKey,
+      "Accept": "application/json"
+    },
+    payload: JSON.stringify(cleanPayload),
+    muteHttpExceptions: true
+  });
+  return buildGroqRelayResponse_(resp);
+}
+
+function handleNvidiaTestRelay_(data) {
+  var nvidiaKey = (data && typeof data.nvidiaKey === "string") ? data.nvidiaKey.trim() : "";
+  if (!nvidiaKey) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 nvidiaKey" });
+  }
+  var resp = UrlFetchApp.fetch("https://integrate.api.nvidia.com/v1/models", {
+    method: "get",
+    headers: {
+      "Authorization": "Bearer " + nvidiaKey,
+      "Accept": "application/json"
+    },
+    muteHttpExceptions: true
+  });
+  return buildGroqRelayResponse_(resp);
+}
+
+function handleNvidiaChatRelay_(data) {
+  var nvidiaKey = (data && typeof data.nvidiaKey === "string") ? data.nvidiaKey.trim() : "";
+  if (!nvidiaKey) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 nvidiaKey" });
+  }
+  var rawPayload = (data && data.payload && typeof data.payload === "object") ? data.payload : {};
+  var model = (typeof rawPayload.model === "string") ? rawPayload.model.trim() : "meta/llama-3.3-70b-instruct";
+  if (!ALLOWED_NVIDIA_MODELS_[model]) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "不支持的 NVIDIA 模型名称" });
+  }
+  if (!Array.isArray(rawPayload.messages) || rawPayload.messages.length === 0 || rawPayload.messages.length > 20) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "对话消息列表无效" });
+  }
+  var cleanMessages = [];
+  var totalChars = 0;
+  for (var i = 0; i < rawPayload.messages.length; i++) {
+    var msg = rawPayload.messages[i];
+    if (!msg || typeof msg !== "object") continue;
+    var role = String(msg.role || "");
+    if (role !== "system" && role !== "user" && role !== "assistant") {
+      return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "消息角色无效" });
+    }
+    var content = typeof msg.content === "string" ? msg.content : "";
+    totalChars += content.length;
+    if (totalChars > 40000) {
+      return jsonOutput_({ status: "error", httpCode: 413, ok: false, message: "单次翻译文本超出上限" });
+    }
+    cleanMessages.push({ role: role, content: content });
+  }
+  if (cleanMessages.length === 0) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "对话消息为空" });
+  }
+
+  var temp = Number(rawPayload.temperature);
+  if (isNaN(temp) || temp < 0 || temp > 1) temp = 0.2;
+  var maxTokens = parseInt(rawPayload.max_tokens, 10);
+  if (isNaN(maxTokens) || maxTokens < 1) maxTokens = 2048;
+  if (maxTokens > 4096) maxTokens = 4096;
+
+  var cleanPayload = {
+    model: model,
+    messages: cleanMessages,
+    temperature: temp,
+    max_tokens: maxTokens
+  };
+
+  var resp = UrlFetchApp.fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+    method: "post",
+    contentType: "application/json",
+    headers: {
+      "Authorization": "Bearer " + nvidiaKey,
+      "Accept": "application/json"
+    },
+    payload: JSON.stringify(cleanPayload),
+    muteHttpExceptions: true
+  });
+  return buildGroqRelayResponse_(resp);
+}
+
 function buildGroqRelayResponse_(resp) {
   var httpCode = resp.getResponseCode();
   var text = resp.getContentText() || "";
@@ -440,7 +718,7 @@ function buildGroqRelayResponse_(resp) {
     status: ok ? "success" : "error",
     ok: ok,
     httpCode: httpCode,
-    relayVersion: "2.3",
+    relayVersion: "2.4",
     data: parsed,
     raw: parsed ? "" : text.substring(0, 300)
   });
@@ -587,9 +865,10 @@ function writePreviewCell_(cell, safeVideoUrl, safeImgUrl) {
 // ── 横排写入 ─────────────────────────────────────────────────
 function writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
                          downloadUrl, folderUrl, notes,
-                         optDownload, optFolder, optNotes, optUrl, importance) {
+                         optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText) {
 
-  var TRACK_ROWS = 2 + (optDownload ? 1 : 0) + (optFolder ? 1 : 0) + (optNotes ? 1 : 0) + (optUrl ? 1 : 0);
+  var useMetricsRow = (optMetricsRow === true);
+  var TRACK_ROWS = 2 + (useMetricsRow ? 1 : 0) + (optDownload ? 1 : 0) + (optFolder ? 1 : 0) + (optNotes ? 1 : 0) + (optUrl ? 1 : 0);
   var normCategory = normalizeCategoryKey_(category);
 
   var realMap = scanHorizontalCategoryMap_(sheet);
@@ -628,10 +907,11 @@ function writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
     var rowOffset = 0;
     sheet.setRowHeight(R + rowOffset, 26);  rowOffset++;
     sheet.setRowHeight(R + rowOffset, 160); rowOffset++;
-    if (optDownload) { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
-    if (optFolder)   { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
-    if (optNotes)    { sheet.setRowHeight(R + rowOffset, 80); rowOffset++; }
-    if (optUrl)      { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
+    if (useMetricsRow) { sheet.setRowHeight(R + rowOffset, 38); rowOffset++; }
+    if (optDownload)   { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
+    if (optFolder)     { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
+    if (optNotes)      { sheet.setRowHeight(R + rowOffset, 80); rowOffset++; }
+    if (optUrl)        { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
     sheet.setRowHeight(R + rowOffset, 16);
 
     realMap[normCategory] = R;
@@ -640,15 +920,16 @@ function writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
   saveIndex(INDEX_CELL, realMap);
 
   writeCard(sheet, R, 4, TRACK_ROWS, dateStr, videoUrl, imageUrlForSheet,
-            downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance);
+            downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance, useMetricsRow, metricsText || "");
 }
 
 // ── 竖排写入 ─────────────────────────────────────────────────
 function writeVertical(sheet, category, dateStr, videoUrl, imageUrlForSheet,
                        downloadUrl, folderUrl, notes,
-                       optDownload, optFolder, optNotes, optUrl, importance) {
+                       optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText) {
 
-  var TRACK_COLS = 2 + (optDownload ? 1 : 0) + (optFolder ? 1 : 0) + (optNotes ? 1 : 0) + (optUrl ? 1 : 0);
+  var useMetricsRow = (optMetricsRow === true);
+  var TRACK_COLS = 2 + (useMetricsRow ? 1 : 0) + (optDownload ? 1 : 0) + (optFolder ? 1 : 0) + (optNotes ? 1 : 0) + (optUrl ? 1 : 0);
   var normCategory = normalizeCategoryKey_(category);
 
   var lastCol  = Math.max(sheet.getLastColumn(), 1);
@@ -675,21 +956,22 @@ function writeVertical(sheet, category, dateStr, videoUrl, imageUrlForSheet,
     var colOffset = 0;
     sheet.setColumnWidth(C + colOffset, 105); colOffset++;
     sheet.setColumnWidth(C + colOffset, 160); colOffset++;
-    if (optDownload) { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
-    if (optFolder)   { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
-    if (optNotes)    { sheet.setColumnWidth(C + colOffset, 240); colOffset++; }
-    if (optUrl)      { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
+    if (useMetricsRow) { sheet.setColumnWidth(C + colOffset, 190); colOffset++; }
+    if (optDownload)   { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
+    if (optFolder)     { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
+    if (optNotes)      { sheet.setColumnWidth(C + colOffset, 240); colOffset++; }
+    if (optUrl)        { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
   }
 
   sheet.setRowHeight(2, 160);
   writeRow(sheet, 2, C, TRACK_COLS, dateStr, videoUrl, imageUrlForSheet,
-           downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance);
+           downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance, useMetricsRow, metricsText || "");
 }
 
 // ── 横排：写一列多行 ──────────────────────────────────────────
 function writeCard(sheet, startRow, col, trackRows, dateStr, videoUrl, imageUrlForSheet,
                    downloadUrl, folderUrl, notes,
-                   optDownload, optFolder, optNotes, optUrl, importance) {
+                   optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText) {
   var cardRange = sheet.getRange(startRow, col, trackRows, 1);
   var dateCell  = sheet.getRange(startRow, col);
   applyCardStyle_(cardRange, dateCell, dateStr, importance);
@@ -701,6 +983,14 @@ function writeCard(sheet, startRow, col, trackRows, dateStr, videoUrl, imageUrlF
 
   var row = startRow + 1;
   writePreviewCell_(sheet.getRange(row, col), safeVideoUrl, safeImgUrl); row++;
+  if (optMetricsRow) {
+    sheet.getRange(row, col)
+      .setNumberFormat("@")
+      .setValue(metricsText || "（未识别到互动数据）")
+      .setWrap(true)
+      .setVerticalAlignment("middle");
+    row++;
+  }
   if (optDownload) { sheet.getRange(row, col).setFormula('=HYPERLINK("' + safeDlUrl + '","📥 下载图片")'); row++; }
   if (optFolder)   { sheet.getRange(row, col).setFormula('=HYPERLINK("' + safeFldUrl + '","📂 打开位置")'); row++; }
   if (optNotes)    {
@@ -723,7 +1013,7 @@ function writeCard(sheet, startRow, col, trackRows, dateStr, videoUrl, imageUrlF
 // ── 竖排：写一行多列 ──────────────────────────────────────────
 function writeRow(sheet, row, startCol, trackCols, dateStr, videoUrl, imageUrlForSheet,
                   downloadUrl, folderUrl, notes,
-                  optDownload, optFolder, optNotes, optUrl, importance) {
+                  optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText) {
   var cardRange = sheet.getRange(row, startCol, 1, trackCols);
   var dateCell  = sheet.getRange(row, startCol);
   applyCardStyle_(cardRange, dateCell, dateStr, importance);
@@ -735,6 +1025,14 @@ function writeRow(sheet, row, startCol, trackCols, dateStr, videoUrl, imageUrlFo
 
   var col = startCol + 1;
   writePreviewCell_(sheet.getRange(row, col), safeVideoUrl, safeImgUrl); col++;
+  if (optMetricsRow) {
+    sheet.getRange(row, col)
+      .setNumberFormat("@")
+      .setValue(metricsText || "（未识别到互动数据）")
+      .setWrap(true)
+      .setVerticalAlignment("middle");
+    col++;
+  }
   if (optDownload) { sheet.getRange(row, col).setFormula('=HYPERLINK("' + safeDlUrl + '","📥 下载图片")'); col++; }
   if (optFolder)   { sheet.getRange(row, col).setFormula('=HYPERLINK("' + safeFldUrl + '","📂 打开位置")'); col++; }
   if (optNotes)    {
@@ -760,23 +1058,72 @@ function saveIndex(cell, indexMap) {
   cell.setNumberFormat("@").setValue(lines.join("\n")).setFontColor("#ffffff").setFontSize(7);
 }
 
-// ── 严格 Google Drive / Sheets ID 提取与白名单字符校验 ─────────
+// ── 严格 Google Drive / Sheets ID 与 resourcekey 提取 ─────────
 function extractId(input) {
   if (!input || typeof input !== "string") return "";
   var trimmed = input.trim();
   var candidate = "";
   if (trimmed.indexOf("http") === 0) {
-    var parts = trimmed.split("/");
-    for (var i = 0; i < parts.length; i++) {
-      var clean = parts[i].split("?").shift().split("#").shift();
-      if (/^[a-zA-Z0-9_-]{20,120}$/.test(clean)) {
-        candidate = clean;
+    // 1. 优先精准匹配常见 Google Drive / Sheets 链接格式
+    var directPatterns = [
+      /\/folders\/([a-zA-Z0-9_-]{10,120})/,
+      /\/spreadsheets\/d\/([a-zA-Z0-9_-]{10,120})/,
+      /\/file\/d\/([a-zA-Z0-9_-]{10,120})/,
+      /\/d\/([a-zA-Z0-9_-]{10,120})/,
+      /[?&]id=([a-zA-Z0-9_-]{10,120})/
+    ];
+    for (var p = 0; p < directPatterns.length; p++) {
+      var m = trimmed.match(directPatterns[p]);
+      if (m && m[1]) {
+        candidate = m[1];
+        break;
+      }
+    }
+    // 2. 兜底扫描路径段
+    if (!candidate) {
+      var parts = trimmed.split("/");
+      for (var i = 0; i < parts.length; i++) {
+        var clean = parts[i].split("?").shift().split("#").shift();
+        if (/^[a-zA-Z0-9_-]{15,120}$/.test(clean)) {
+          candidate = clean;
+        }
       }
     }
   } else {
     candidate = trimmed.split("?").shift().split("#").shift();
   }
   return /^[a-zA-Z0-9_-]{10,120}$/.test(candidate) ? candidate : "";
+}
+
+function extractResourceKey_(input) {
+  if (!input || typeof input !== "string") return "";
+  var m = input.match(/[?&]resourcekey=([a-zA-Z0-9_-]+)/i);
+  return (m && m[1]) ? m[1] : "";
+}
+
+function probeDriveFolderWithToken_(folderId, token, resourceKey) {
+  var safeId = extractId(folderId);
+  if (!safeId || !token) return { ok: false, error: "参数无效" };
+  var url = "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(safeId) +
+    "?supportsAllDrives=true&fields=id,name,mimeType";
+  var headers = { "Authorization": "Bearer " + token };
+  if (resourceKey) {
+    headers["X-Goog-Drive-Resource-Keys"] = safeId + "/" + resourceKey;
+  }
+  var res = UrlFetchApp.fetch(url, {
+    method: "get",
+    headers: headers,
+    muteHttpExceptions: true
+  });
+  var code = res.getResponseCode();
+  var text = res.getContentText() || "";
+  var json = null;
+  try { json = JSON.parse(text); } catch (e) {}
+  if (code >= 200 && code < 300 && json && json.id) {
+    return { ok: true, id: json.id, name: json.name || "", mimeType: json.mimeType || "" };
+  }
+  var msg = (json && json.error && json.error.message) ? json.error.message : ("HTTP " + code);
+  return { ok: false, error: msg };
 }
 
 // ============================================================
