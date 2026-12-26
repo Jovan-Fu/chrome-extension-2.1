@@ -1,5 +1,5 @@
 /**
- * 智能截图助手 Pro v2.4 — Cloudflare Workers Groq 安全反向代理模板
+ * 智能截图助手 Pro v2.4.1 — Cloudflare Workers Groq 安全反向代理模板
  *
  * 用途：在全局 VPN（如 NordVPN 等无网址分流的桌面 VPN）环境下，
  *       将 Groq API 请求安全转发至 https://api.groq.com，避免共享 VPN IP 触发 403 Access denied。
@@ -95,7 +95,7 @@ export default {
     // 健康检查页（需先通过 PROXY_TOKEN 鉴权）
     if (request.method === "GET" && (normalizedPath === "" || normalizedPath === "/health")) {
       return new Response(
-        JSON.stringify({ ok: true, service: "groq-worker-proxy", version: "2.4" }),
+        JSON.stringify({ ok: true, service: "groq-worker-proxy", version: "2.4.1" }),
         { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" } }
       );
     }

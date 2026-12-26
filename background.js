@@ -1,5 +1,5 @@
 // ============================================================
-//  智能截图助手 Pro v2.4 — Background Service Worker
+//  智能截图助手 Pro v2.4.1 — Background Service Worker
 //  核心特性：
 //  1. 多 AI 引擎自由切换与自动容灾：Google Gemini（小语种语音直出识别+翻译+视觉 OCR 兜底）、
 //     NVIDIA NIM（强力大模型翻译）、Groq（Whisper + Llama）与 Google 免费翻译。
@@ -36,8 +36,80 @@ const GROQ_TRANSLATE_MODELS = [
   "llama-3.1-8b-instant"
 ];
 
+function isGoogleAqKey(rawKey) {
+  return /^AQ\.[0-9A-Za-z._=-]{20,}$/.test(String(rawKey || "").trim());
+}
+
 function isVertexExpressKey(rawKey) {
-  return /^AQ\.[0-9A-Za-z._-]{20,}$/.test(String(rawKey || "").trim());
+  // 兼容旧符号名：注意 2026 年新版 Google AI Studio Key 也以 AQ. 开头，绝不按前缀强行走 Vertex Express！
+  return isGoogleAqKey(rawKey);
+}
+
+// 每个 AQ. Key 命中的实际端点缓存（"studio" = generativelanguage.googleapis.com，"vertex" = aiplatform.googleapis.com）
+// 仅保存脱敏指纹，绝不额外落盘明文 Key；默认所有 Key（含 AQ.）一律优先走 Google AI Studio
+const geminiKeyEndpointMem = {};
+
+function getGeminiKeyFingerprint(rawKey) {
+  const k = String(rawKey || "").trim();
+  if (k.length < 16) return "";
+  return `${k.slice(0, 8)}..${k.slice(-6)}:${k.length}`;
+}
+
+function getPreferredGeminiEndpoint(rawKey, storedMap) {
+  if (!isGoogleAqKey(rawKey)) return "studio";
+  const fp = getGeminiKeyFingerprint(rawKey);
+  if (!fp) return "studio";
+  const memVal = geminiKeyEndpointMem[fp];
+  if (memVal === "vertex" || memVal === "studio") return memVal;
+  const storedVal = (storedMap && typeof storedMap === "object") ? storedMap[fp] : "";
+  if (storedVal === "vertex" || storedVal === "studio") {
+    geminiKeyEndpointMem[fp] = storedVal;
+    return storedVal;
+  }
+  return "studio";
+}
+
+function rememberGeminiEndpoint(rawKey, endpoint) {
+  if (!isGoogleAqKey(rawKey) || (endpoint !== "studio" && endpoint !== "vertex")) return;
+  const fp = getGeminiKeyFingerprint(rawKey);
+  if (!fp) return;
+  const prev = geminiKeyEndpointMem[fp];
+  geminiKeyEndpointMem[fp] = endpoint;
+  if (prev === endpoint) return;
+  try {
+    chrome.storage.local.get(["geminiKeyEndpoints"], (d) => {
+      if (chrome.runtime.lastError) return;
+      const map = (d && d.geminiKeyEndpoints && typeof d.geminiKeyEndpoints === "object" && !Array.isArray(d.geminiKeyEndpoints))
+        ? { ...d.geminiKeyEndpoints }
+        : {};
+      map[fp] = endpoint;
+      const keys = Object.keys(map);
+      if (keys.length > 40) {
+        for (const oldK of keys.slice(0, keys.length - 40)) delete map[oldK];
+      }
+      safeStorageSet({ geminiKeyEndpoints: map });
+    });
+  } catch (e) {}
+}
+
+function isGoogleEndpointMismatchError(httpStatus, errMessage, rawText) {
+  if (httpStatus !== 401 && httpStatus !== 403 && httpStatus !== 400) return false;
+  const combined = ((errMessage || "") + " " + (rawText || "")).toLowerCase();
+  if (combined.includes("location is not supported") || combined.includes("user location")) return false;
+  return (
+    combined.includes("has not been used in project") ||
+    combined.includes("service_disabled") ||
+    combined.includes("is disabled") ||
+    combined.includes("api_key_service_blocked") ||
+    combined.includes("access_token_type_unsupported") ||
+    combined.includes("api keys are not supported") ||
+    combined.includes("invalid authentication credentials") ||
+    combined.includes("request had invalid authentication") ||
+    combined.includes("aiplatform.googleapis.com") ||
+    combined.includes("generativelanguage.googleapis.com") ||
+    (httpStatus === 401 && combined.includes("unauthenticated")) ||
+    (httpStatus === 403 && combined.includes("permission_denied"))
+  );
 }
 
 function isRetiredGeminiModel(modelId) {
@@ -1040,6 +1112,12 @@ function formatFriendlyGeminiError(httpStatus, errMessage, rawText, routeLabel) 
   if (lower.includes("location is not supported") || lower.includes("user location")) {
     return `【${routeLabel}】当前 VPN 节点地区不支持 Gemini 直连，请配置 GAS 链接并保持「自动容灾」或切换「仅 GAS 后端中转」`;
   }
+  if (lower.includes("has not been used in project") || lower.includes("service_disabled") || lower.includes("api_key_service_blocked")) {
+    const apiHint = lower.includes("aiplatform.googleapis.com")
+      ? "Vertex AI / Agent Platform API"
+      : (lower.includes("generativelanguage.googleapis.com") ? "Generative Language API" : "目标 Google API");
+    return `【${routeLabel}】对应 Google Cloud 项目未启用 ${apiHint}（403 SERVICE_DISABLED）：若为 AI Studio 密钥请确认 Generative Language API 已开启；若为 Vertex Express 密钥请在 GCP 控制台启用 aiplatform.googleapis.com 后等待 1~3 分钟重试`;
+  }
   if (httpStatus === 429 || lower.includes("resource_exhausted") || lower.includes("quota") || lower.includes("rate limit")) {
     return "Gemini 触发免费配额/频率限制 (429)，请稍等片刻或切换到 Flash-Lite / 备选引擎";
   }
@@ -1049,14 +1127,15 @@ function formatFriendlyGeminiError(httpStatus, errMessage, rawText, routeLabel) 
   return `【${routeLabel}】${raw.substring(0, 260)}`;
 }
 
-async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, requestId, fastFail429 }) {
-  const isVertex   = isVertexExpressKey(geminiKey);
+async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, requestId, fastFail429, endpoint }) {
+  const targetEndpoint = (endpoint === "vertex") ? "vertex" : "studio";
+  const isVertex   = (targetEndpoint === "vertex");
   const routeLabel = isVertex ? "直连 Vertex Express" : "直连 Gemini";
 
-  // Vertex AI Express Mode (AQ. Key) 不支持 GET /models 列表接口，改用并发轻量探测 4 个在役极速模型
+  // 仅当目标端点明确为 Vertex AI Express 时才走 4 模型并发探测（AI Studio 无论 AIza 还是 AQ. 均支持 GET /models）
   if (isVertex && kind === "test") {
     if (isCancelled(requestId)) {
-      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel, endpointUsed: targetEndpoint };
     }
     const probeResults = await Promise.all(VERTEX_EXPRESS_FLASH_MODELS.map(async (probeModel) => {
       const probeUrl = `${DEFAULT_VERTEX_EXPRESS_BASE}/${encodeURIComponent(probeModel)}:generateContent`;
@@ -1107,7 +1186,7 @@ async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, reque
     }));
 
     if (probeResults.some((r) => r.cancelled)) {
-      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel, endpointUsed: targetEndpoint };
     }
     const okModels = probeResults.filter((r) => r.ok);
     if (okModels.length > 0) {
@@ -1115,6 +1194,7 @@ async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, reque
         ok: true,
         httpStatus: okModels[0].httpStatus || 200,
         routeLabel,
+        endpointUsed: targetEndpoint,
         data: {
           models: okModels.map((r) => ({
             name: "models/" + r.model,
@@ -1133,6 +1213,7 @@ async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, reque
       rawErr: chosen?.rawErr || "",
       error: chosen?.error || `【${routeLabel}】未探测到可用 Gemini 模型`,
       routeLabel,
+      endpointUsed: targetEndpoint,
       shouldFailover: Boolean(failoverErr)
     };
   }
@@ -1147,7 +1228,7 @@ async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, reque
   const maxAttempts = fastFail429 ? 1 : 2;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (isCancelled(requestId)) {
-      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel, endpointUsed: targetEndpoint };
     }
     try {
       const fetchOpts = kind === "test"
@@ -1175,7 +1256,7 @@ async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, reque
         continue;
       }
       if (resp.ok && parsed) {
-        return { ok: true, httpStatus: resp.status, data: parsed, routeLabel };
+        return { ok: true, httpStatus: resp.status, data: parsed, routeLabel, endpointUsed: targetEndpoint };
       }
       const apiErrMsg = parsed?.error?.message || parsed?.message || "";
       return {
@@ -1185,11 +1266,12 @@ async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, reque
         rawErr: apiErrMsg || rawText.substring(0, 300),
         error: formatFriendlyGeminiError(resp.status, apiErrMsg, rawText, routeLabel),
         routeLabel,
+        endpointUsed: targetEndpoint,
         shouldFailover: isGeminiFailoverError(resp.status, apiErrMsg, rawText)
       };
     } catch (err) {
       if (err && err.isCancelled) {
-        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel, endpointUsed: targetEndpoint };
       }
       return {
         ok: false,
@@ -1197,29 +1279,31 @@ async function executeGeminiDirectRoute({ geminiKey, kind, model, payload, reque
         rawErr: err?.message || String(err),
         error: `【${routeLabel}】网络请求失败：${err?.message || String(err)}`,
         routeLabel,
+        endpointUsed: targetEndpoint,
         shouldFailover: true
       };
     }
   }
 }
 
-async function executeGeminiGasRoute({ gasUrl, geminiKey, kind, model, payload, requestId, fastFail429 }) {
-  const routeLabel = "GAS 后端中转 (Gemini)";
+async function executeGeminiGasRoute({ gasUrl, geminiKey, kind, model, payload, requestId, fastFail429, endpoint }) {
+  const targetEndpoint = (endpoint === "vertex") ? "vertex" : "studio";
+  const routeLabel = targetEndpoint === "vertex" ? "GAS 后端中转 (Vertex Express)" : "GAS 后端中转 (Gemini)";
   let validatedGasUrl;
   try {
     validatedGasUrl = validateGasUrl(gasUrl);
   } catch (e) {
-    return { ok: false, httpStatus: 0, error: e.message, routeLabel, shouldFailover: false };
+    return { ok: false, httpStatus: 0, error: e.message, routeLabel, endpointUsed: targetEndpoint, shouldFailover: false };
   }
   const bodyObj = kind === "test"
-    ? { action: "geminiTest", geminiKey }
-    : { action: "geminiGenerate", geminiKey, model: (model || "").replace(/^models\//i, "").trim(), payload };
+    ? { action: "geminiTest", geminiKey, endpoint: targetEndpoint }
+    : { action: "geminiGenerate", geminiKey, endpoint: targetEndpoint, model: (model || "").replace(/^models\//i, "").trim(), payload };
 
   const maxAttempts = fastFail429 ? 1 : 2;
   let gatewayRetried = false;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (isCancelled(requestId)) {
-      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+      return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel, endpointUsed: targetEndpoint };
     }
     try {
       const resp = await managedFetch(validatedGasUrl, {
@@ -1243,6 +1327,7 @@ async function executeGeminiGasRoute({ gasUrl, geminiKey, kind, model, payload, 
           httpStatus: resp.status,
           error: "【GAS 后端中转】返回了非 JSON 内容，请确认 GAS 已部署为「所有人」且为 v2.4 新版",
           routeLabel,
+          endpointUsed: targetEndpoint,
           shouldFailover: resp.status >= 500
         };
       }
@@ -1253,16 +1338,18 @@ async function executeGeminiGasRoute({ gasUrl, geminiKey, kind, model, payload, 
           httpStatus: 400,
           error: "【GAS 后端中转】检测到您部署的 apps_script.gs 仍是旧版，请粘贴 v2.4 版代码并点击「管理部署 → 新版本」更新后再试",
           routeLabel,
+          endpointUsed: targetEndpoint,
           shouldFailover: false
         };
       }
       const upstreamCode = gasJson.httpCode || (gasJson.ok ? 200 : 500);
+      const resolvedEp = (gasJson.endpointUsed === "vertex" || gasJson.endpointUsed === "studio") ? gasJson.endpointUsed : targetEndpoint;
       if (upstreamCode === 429 && attempt < maxAttempts - 1) {
         await sleep(1500, requestId);
         continue;
       }
       if (gasJson.ok && gasJson.data) {
-        return { ok: true, httpStatus: upstreamCode, data: gasJson.data, routeLabel };
+        return { ok: true, httpStatus: upstreamCode, data: gasJson.data, routeLabel, endpointUsed: resolvedEp };
       }
       const apiErrMsg = gasJson.data?.error?.message || gasJson.message || gasJson.raw || "";
       return {
@@ -1272,17 +1359,19 @@ async function executeGeminiGasRoute({ gasUrl, geminiKey, kind, model, payload, 
         rawErr: apiErrMsg,
         error: formatFriendlyGeminiError(upstreamCode, apiErrMsg, gasJson.raw || "", routeLabel),
         routeLabel,
+        endpointUsed: resolvedEp,
         shouldFailover: false
       };
     } catch (err) {
       if (err && err.isCancelled) {
-        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel };
+        return { ok: false, cancelled: true, httpStatus: 0, error: "请求已取消", routeLabel, endpointUsed: targetEndpoint };
       }
       return {
         ok: false,
         httpStatus: 0,
         error: `【${routeLabel}】连接 GAS 失败：${err?.message || String(err)}`,
         routeLabel,
+        endpointUsed: targetEndpoint,
         shouldFailover: true
       };
     }
@@ -1290,7 +1379,7 @@ async function executeGeminiGasRoute({ gasUrl, geminiKey, kind, model, payload, 
 }
 
 async function callGeminiWithFailover(params, allowOverride) {
-  const cfg = await getStorage(["geminiKey", "geminiRouteMode", "gasUrl"]);
+  const cfg = await getStorage(["geminiKey", "geminiRouteMode", "gasUrl", "geminiKeyEndpoints"]);
   const useOverride = Boolean(allowOverride);
   const geminiKey = ((useOverride && params.geminiKey != null ? params.geminiKey : cfg.geminiKey) || "").trim();
   const mode      = ((useOverride && params.geminiRouteMode ? params.geminiRouteMode : cfg.geminiRouteMode) || "auto").trim();
@@ -1307,43 +1396,72 @@ async function callGeminiWithFailover(params, allowOverride) {
     }
   }
 
-  const routes = [];
-  if (mode === "direct") {
-    routes.push({ type: "direct", label: isVertexExpressKey(geminiKey) ? "直连 Vertex Express" : "直连 Gemini" });
-  } else if (mode === "gas") {
-    if (!gasUrl) return { ok: false, error: "已选仅 GAS 后端中转，但尚未填写有效的 GAS 部署链接", attempts: [] };
-    routes.push({ type: "gas", label: "GAS 后端中转 (Gemini)" });
-  } else {
-    const directRoute = { type: "direct", label: isVertexExpressKey(geminiKey) ? "直连 Vertex Express" : "直连 Gemini" };
-    if (gasUrl && getPreferredRoute("gemini") === "gas") {
-      routes.push({ type: "gas", label: "GAS 后端中转 (Gemini)" });
-      routes.push(directRoute);
+  // 所有 Key（含新版 AI Studio AQ. Key）默认一律优先走 Google AI Studio (generativelanguage.googleapis.com)；
+  // 仅当 AQ. Key 明确遭遇端点未启用/类型不匹配 (401/403) 时才自动回退探测 Vertex Express，并按指纹记忆命中端点。
+  const explicitEp = (params.endpoint === "studio" || params.endpoint === "vertex") ? params.endpoint : "";
+  const primaryEp = explicitEp || getPreferredGeminiEndpoint(geminiKey, cfg.geminiKeyEndpoints);
+  const endpointsToTry = explicitEp
+    ? [explicitEp]
+    : (isGoogleAqKey(geminiKey) ? [primaryEp, primaryEp === "studio" ? "vertex" : "studio"] : ["studio"]);
+
+  const runForEndpoint = async (ep, attempts) => {
+    const routes = [];
+    const directLabel = ep === "vertex" ? "直连 Vertex Express" : "直连 Gemini";
+    const gasLabel    = ep === "vertex" ? "GAS 后端中转 (Vertex Express)" : "GAS 后端中转 (Gemini)";
+    if (mode === "direct") {
+      routes.push({ type: "direct", label: directLabel });
+    } else if (mode === "gas") {
+      if (!gasUrl) return { ok: false, error: "已选仅 GAS 后端中转，但尚未填写有效的 GAS 部署链接", attempts, endpointUsed: ep };
+      routes.push({ type: "gas", label: gasLabel });
     } else {
-      routes.push(directRoute);
-      if (gasUrl) routes.push({ type: "gas", label: "GAS 后端中转 (Gemini)" });
+      const directRoute = { type: "direct", label: directLabel };
+      if (gasUrl && getPreferredRoute("gemini") === "gas") {
+        routes.push({ type: "gas", label: gasLabel });
+        routes.push(directRoute);
+      } else {
+        routes.push(directRoute);
+        if (gasUrl) routes.push({ type: "gas", label: gasLabel });
+      }
     }
-  }
+
+    let lastRes = null;
+    for (const r of routes) {
+      if (isCancelled(params.requestId)) {
+        return { ok: false, cancelled: true, error: "请求已取消", attempts, endpointUsed: ep };
+      }
+      const startMs = Date.now();
+      const res = r.type === "gas"
+        ? await executeGeminiGasRoute({ gasUrl, geminiKey, kind: params.kind, model: params.model, payload: params.payload, requestId: params.requestId, fastFail429: params.fastFail429, endpoint: ep })
+        : await executeGeminiDirectRoute({ geminiKey, kind: params.kind, model: params.model, payload: params.payload, requestId: params.requestId, fastFail429: params.fastFail429, endpoint: ep });
+      const latencyMs = Date.now() - startMs;
+      attempts.push({ route: r.label, ok: Boolean(res.ok), httpStatus: res.httpStatus || 0, latencyMs, error: res.ok ? "" : (res.error || "") });
+      lastRes = { ...res, latencyMs, attempts, endpointUsed: res.endpointUsed || ep };
+      if (res.ok) {
+        if (mode === "auto") setPreferredRoute("gemini", r.type);
+        rememberGeminiEndpoint(geminiKey, lastRes.endpointUsed || ep);
+        return lastRes;
+      }
+      if (res.cancelled || !res.shouldFailover) return lastRes;
+    }
+    return lastRes || { ok: false, error: "无可用 Gemini 通道", attempts, endpointUsed: ep };
+  };
 
   const attempts = [];
-  let lastRes = null;
-  for (const r of routes) {
-    if (isCancelled(params.requestId)) {
-      return { ok: false, cancelled: true, error: "请求已取消", attempts };
-    }
-    const startMs = Date.now();
-    const res = r.type === "gas"
-      ? await executeGeminiGasRoute({ gasUrl, geminiKey, kind: params.kind, model: params.model, payload: params.payload, requestId: params.requestId, fastFail429: params.fastFail429 })
-      : await executeGeminiDirectRoute({ geminiKey, kind: params.kind, model: params.model, payload: params.payload, requestId: params.requestId, fastFail429: params.fastFail429 });
-    const latencyMs = Date.now() - startMs;
-    attempts.push({ route: r.label, ok: Boolean(res.ok), httpStatus: res.httpStatus || 0, latencyMs, error: res.ok ? "" : (res.error || "") });
-    lastRes = { ...res, latencyMs, attempts };
-    if (res.ok) {
-      if (mode === "auto") setPreferredRoute("gemini", r.type);
-      return lastRes;
-    }
-    if (res.cancelled || !res.shouldFailover) return lastRes;
+  const firstRes = await runForEndpoint(endpointsToTry[0], attempts);
+  if (firstRes.ok || firstRes.cancelled || endpointsToTry.length < 2) {
+    return firstRes;
   }
-  return lastRes || { ok: false, error: "无可用 Gemini 通道", attempts };
+
+  if (isGoogleEndpointMismatchError(firstRes.httpStatus, firstRes.rawErr || firstRes.error, "")) {
+    const secondRes = await runForEndpoint(endpointsToTry[1], attempts);
+    if (secondRes.ok || secondRes.cancelled) {
+      return secondRes;
+    }
+    // 两个端点均失败时优先保留 AI Studio 主端点错误，避免误导 AI Studio 用户看到 Vertex 报错
+    return { ...firstRes, attempts };
+  }
+
+  return firstRes;
 }
 
 function applyGeminiSpeedConfig(payload, modelId) {
@@ -1384,7 +1502,7 @@ function isThinkingConfigError(httpStatus, errMsg) {
 
 async function callGeminiGenerateSmart(payload, requestId, onProgress) {
   const report = typeof onProgress === "function" ? onProgress : () => {};
-  const cfg = await getStorage(["aiKeyPool", "geminiKey", "geminiModel", "geminiDetectedModel", "vertexDetectedModel", "geminiLiveModels"]);
+  const cfg = await getStorage(["aiKeyPool", "geminiKey", "geminiModel", "geminiDetectedModel", "vertexDetectedModel", "geminiLiveModels", "geminiKeyEndpoints"]);
   const rawKeys = getPooledKeys(cfg).gemini;
   if (rawKeys.length === 0) {
     return { ok: false, error: "Key 池中未配置 Google Gemini Key (AIza... / AQ....)" };
@@ -1413,13 +1531,13 @@ async function callGeminiGenerateSmart(payload, requestId, onProgress) {
 
   for (let kIdx = 0; kIdx < orderedKeys.length; kIdx++) {
     const activeKey = orderedKeys[kIdx];
-    const isVertexKey = isVertexExpressKey(activeKey);
+    const isVertexKey = getPreferredGeminiEndpoint(activeKey, cfg.geminiKeyEndpoints) === "vertex";
     const tried = new Set();
     const candidates = [];
     let discoveredOnce = false;
     let detected = isVertexKey ? vertexDetected : geminiDetected;
 
-    // 仅 AIza Key 在未缓存模型且距上次探测 >10 分钟时才主动列出模型；AQ. Key 直接调用候选模型避免双重延迟
+    // 所有 AI Studio Key（含旧版 AIza 与新版 AQ.）在未缓存模型且距上次探测 >10 分钟时主动列出完整在役模型；已确认纯 Vertex Key 直接调候选模型
     const needFastProbe = !isVertexKey && userModel === "auto" && !detected && (Date.now() - lastFastLiteProbeAt > 10 * 60 * 1000);
     if (needFastProbe) {
       discoveredOnce = true;
@@ -1431,12 +1549,17 @@ async function callGeminiGenerateSmart(payload, requestId, onProgress) {
         const live = extractPreferredGeminiFlashModels(fastProbe.data);
         if (live.length > 0) {
           detected = live[0];
-          geminiDetected = detected;
-          safeStorageSet({
-            geminiDetectedModel: detected,
-            geminiLiveModels: live.slice(0, 12),
-            geminiModelsUpdatedAt: Date.now()
-          });
+          if (fastProbe.endpointUsed === "vertex") {
+            vertexDetected = detected;
+            safeStorageSet({ vertexDetectedModel: detected });
+          } else {
+            geminiDetected = detected;
+            safeStorageSet({
+              geminiDetectedModel: detected,
+              geminiLiveModels: live.slice(0, 12),
+              geminiModelsUpdatedAt: Date.now()
+            });
+          }
           for (const lm of live.slice(0, 3)) candidates.push(lm);
         }
       } else if (fastProbe.httpStatus === 401 || fastProbe.httpStatus === 403) {
@@ -1502,8 +1625,9 @@ async function callGeminiGenerateSmart(payload, requestId, onProgress) {
 
       if (res.ok) {
         markKeyHealthy(rawKeys, "gemini", activeKey);
+        const usedVertex = (res.endpointUsed === "vertex");
         if (modelId !== detected) {
-          if (isVertexKey) {
+          if (usedVertex) {
             vertexDetected = modelId;
             safeStorageSet({ vertexDetectedModel: modelId });
           } else {
@@ -2881,7 +3005,7 @@ async function handleTestKeyPool(request) {
           : (res.error || "连接失败"),
         recommendedModel: rec,
         models: flashModels,
-        isVertex: isVertexExpressKey(key)
+        isVertex: res.endpointUsed === "vertex"
       };
     }
     if (type === "nvidia") {
@@ -3037,7 +3161,7 @@ function setExtensionUpdateBadge(hasUpdate) {
 }
 
 async function refreshGeminiLiveModels(force, requestId) {
-  const cfg = await getStorage(["aiKeyPool", "geminiKey", "geminiLiveModels", "geminiModelsUpdatedAt", "geminiDetectedModel"]);
+  const cfg = await getStorage(["aiKeyPool", "geminiKey", "geminiLiveModels", "geminiModelsUpdatedAt", "geminiDetectedModel", "geminiKeyEndpoints"]);
   const now = Date.now();
   const cachedModels = Array.isArray(cfg.geminiLiveModels)
     ? cfg.geminiLiveModels.filter((m) => typeof m === "string" && m && !isRetiredGeminiModel(m))
@@ -3057,10 +3181,10 @@ async function refreshGeminiLiveModels(force, requestId) {
     return { success: false, noKey: true, error: "Key 池尚未添加 Google Gemini Key，暂无法在线同步最新模型", models: cachedModels };
   }
 
-  // 同步在线模型列表时优先使用 AIza Key（可拉取完整在役目录），其次再尝试 AQ. Key
+  // 同步在线模型列表时优先使用 AI Studio 端点 Key（含 AIza 与新版 AI Studio AQ.），已确认纯 Vertex Key 靠后
   const orderedKeys = orderKeysFromCursor(rawKeys, "gemini").sort((a, b) => {
-    const av = isVertexExpressKey(a) ? 1 : 0;
-    const bv = isVertexExpressKey(b) ? 1 : 0;
+    const av = getPreferredGeminiEndpoint(a, cfg.geminiKeyEndpoints) === "vertex" ? 1 : 0;
+    const bv = getPreferredGeminiEndpoint(b, cfg.geminiKeyEndpoints) === "vertex" ? 1 : 0;
     return av - bv;
   });
   let lastErr = "同步模型列表失败";
@@ -3071,7 +3195,7 @@ async function refreshGeminiLiveModels(force, requestId) {
       const liveModels = extractPreferredGeminiFlashModels(res.data).slice(0, 12);
       if (liveModels.length > 0) {
         const ts = Date.now();
-        const patch = isVertexExpressKey(activeKey)
+        const patch = res.endpointUsed === "vertex"
           ? { geminiLiveModels: liveModels, vertexDetectedModel: liveModels[0], geminiModelsUpdatedAt: ts }
           : { geminiLiveModels: liveModels, geminiDetectedModel: liveModels[0], geminiModelsUpdatedAt: ts };
         await new Promise((r) => chrome.storage.local.set(patch, () => { void chrome.runtime.lastError; r(); }));
@@ -3096,8 +3220,8 @@ async function handleCheckExtensionUpdate(opts) {
   const rawRepo = (opts && opts.repo !== undefined) ? opts.repo : cfg.updateRepo;
   const repo = resolveConfiguredUpdateRepo(rawRepo);
   const currentVersion = (chrome.runtime && chrome.runtime.getManifest)
-    ? (chrome.runtime.getManifest().version || "2.4")
-    : "2.4";
+    ? (chrome.runtime.getManifest().version || "2.4.1")
+    : "2.4.1";
 
   if (!repo) {
     setExtensionUpdateBadge(false);
@@ -3719,7 +3843,7 @@ chrome.runtime.onMessage.addListener(function(request, sender, sendResponse) {
         const flashModels = res.ok && res.data ? extractPreferredGeminiFlashModels(res.data) : [];
         const recommendedModel = flashModels[0] || "";
         if (recommendedModel) {
-          const patch = isVertexExpressKey(request.geminiKey)
+          const patch = res.endpointUsed === "vertex"
             ? { vertexDetectedModel: recommendedModel }
             : {
                 geminiDetectedModel: recommendedModel,

@@ -1,5 +1,5 @@
 // ============================================================
-//  智能截图助手 Pro v2.4 — Popup 设置面板逻辑
+//  智能截图助手 Pro v2.4.1 — Popup 设置面板逻辑
 // ============================================================
 
 const ALLOWED_ROUTE_MODES         = ["auto", "gas", "custom", "direct"];
@@ -179,7 +179,7 @@ function detectApiKeyType(rawToken) {
   const stripped = s.replace(/^(?:google|gemini|vertex|vertex[_-]?ai|nvidia|nim|groq|api[_-]?key|key)\s*[:=]\s*/i, "").trim();
   const k = stripped || s;
 
-  if (/^AIza[0-9A-Za-z_-]{20,}$/.test(k) || /^AQ\.[0-9A-Za-z._-]{20,}$/.test(k)) return { type: "gemini", key: k };
+  if (/^AIza[0-9A-Za-z_-]{20,}$/.test(k) || /^AQ\.[0-9A-Za-z._=-]{20,}$/.test(k)) return { type: "gemini", key: k };
   if (/^nvapi-[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "nvidia", key: k };
   if (/^gsk_[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "groq", key: k };
   if (/^helloworld$/i.test(k) || /^K\d{10,20}$/.test(k) || /^OCRS[0-9A-Za-z]{8,24}$/i.test(k) || /^[0-9a-f]{10,16}$/i.test(k)) {
@@ -367,7 +367,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function renderUpdateStatusUI(status, dismissedVersion) {
-    const curVer = (chrome.runtime && chrome.runtime.getManifest) ? (chrome.runtime.getManifest().version || "2.4") : "2.4";
+    const curVer = (chrome.runtime && chrome.runtime.getManifest) ? (chrome.runtime.getManifest().version || "2.4.1") : "2.4.1";
     latestUpdateMeta = status || null;
     if (!status || !status.configured) {
       if (updateBanner) updateBanner.style.display = "none";
@@ -870,7 +870,7 @@ document.addEventListener("DOMContentLoaded", () => {
       "aiKeyPool", "geminiKey", "nvidiaKey", "groqKey", "visionKey"
     ], (data) => {
       const config = {
-        _note:               "智能截图助手 Pro v2.4 配置 — " + new Date().toLocaleString("zh-CN"),
+        _note:               "智能截图助手 Pro v2.4.1 配置 — " + new Date().toLocaleString("zh-CN"),
         gasUrl:              data.gasUrl      || "",
         sheetId:             data.sheetId     || "",
         sheetName:           data.sheetName   || "",

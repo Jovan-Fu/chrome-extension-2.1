@@ -1,8 +1,12 @@
-# 📸 智能截图助手 Pro v2.4
+# 📸 智能截图助手 Pro v2.4.1
 
 > 一款专为自媒体、运营与研究人员打造的高效素材采集工具：支持多平台一键视频截图、自由框选、**Google Gemini / Groq 多引擎语音识别（原生攻克马达加斯加语等 100+ 小语种）**、**Google Gemini / NVIDIA NIM / Groq 多引擎 AI 翻译**、OCR 图片识字与 Gemini 视觉兜底、**四大平台互动数据自动抓取**、**VPN 稳定中转容灾**与**三档重要度表格高亮**，自动保存高清截图至 Google Drive 并同步至 Google Sheets（受限文档支持导入 GCP 服务账号 JSON）。
 
 ---
+
+## 🆕 v2.4.1 重要修复（2026-12-26）
+
+* **🔑 修复新版 Google AI Studio `AQ.` Key 误走 Vertex 报 403**：自 2026 年起在 `aistudio.google.com` 新申请的免费 Key 均为 `AQ.` 开头，现改为**所有 `AIza...` 与 `AQ....` Key 一律默认优先直连 Google AI Studio (`generativelanguage.googleapis.com/v1beta`)**；仅当纯 Vertex Express Key 遭遇 `401/403` 端点未启用时才自动回退至 `aiplatform.googleapis.com` 并按脱敏指纹记忆；兼容含 `=` 字符的 `AQ.` Key，同步更新 GAS 后端中转 (`apps_script.gs`) 与完整中文错误引导。
 
 ## 🆕 v2.4 核心升级亮点（大版本）
 
@@ -102,7 +106,7 @@
 ## 📁 项目文件架构
 
 ```text
-├── manifest.json                   # Chrome 扩展清单 (Manifest V3, v2.4, 精确主机白名单 + 标准正方图标)
+├── manifest.json                   # Chrome 扩展清单 (Manifest V3, v2.4.1, 精确主机白名单 + 标准正方图标)
 ├── background.js                   # Service Worker：Gemini/Vertex/NVIDIA/Groq 多引擎容灾、通道缓存、并发体检与防吞字翻译
 ├── content.js                      # 页面交互引擎：大内容框、高清灯箱、三档重要度、四平台互动抓取、0秒字幕与保真音频引擎
 ├── content.css                     # 悬浮工具栏、放大视图弹窗、灯箱、互动条、三档高亮与台词弹窗样式

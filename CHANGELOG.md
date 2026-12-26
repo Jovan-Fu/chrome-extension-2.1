@@ -4,6 +4,16 @@
 
 ---
 
+## [v2.4.1] — 2026-12-26（紧急修复：新版 Google AI Studio `AQ.` Key 智能双端点路由）
+
+### 关键修复
+- **🔑 彻底修复 Google AI Studio 新版 `AQ.` Key 报 `403 Agent Platform API disabled`**：
+  - 纠正将所有 `AQ.` 前缀强制路由到 Vertex AI Express（`aiplatform.googleapis.com`）的错误逻辑；改为**无论旧版 `AIza...` 还是 2026 新版 `AQ....`，默认一律优先请求 Google AI Studio（`generativelanguage.googleapis.com/v1beta`）**，支持直接拉取完整在线模型列表；
+  - 仅当纯 Vertex AI Express `AQ.` Key 在 AI Studio 返回 `401/403`（`SERVICE_DISABLED` / `API_KEY_SERVICE_BLOCKED` / `ACCESS_TOKEN_TYPE_UNSUPPORTED`）时自动无缝回退到 `aiplatform.googleapis.com`，并按脱敏指纹记忆实际生效端点（二次请求直达零试错）；
+  - 兼容含 `=` 字符的 `AQ.` Key 识别；将 `403 SERVICE_DISABLED` 报错转为清晰中文引导；同步升级 `apps_script.gs` GAS 中转双端点路由。
+
+---
+
 ## [v2.4] — 2026-12-19（重大升级：极简智能 AI Key 池 · 多 Key 轮询 · Google Gemini + NVIDIA + Groq）
 
 ### 新增功能与交互重构
@@ -29,7 +39,7 @@
 
 ### 深度自检、最新模型对齐与全链路提速加固（2026-12-25，保持 v2.4）
 - **🤖 全面更新至最新在役模型 & 合规清理**：
-  - 彻底清除已下架的 Gemini `1.x / 2.x`（含 `2.5`）及过期预览名；同步支持 AI Studio（`AIza...`）与 Vertex AI Express（`AQ....`），优先 `gemini-3.5-flash-lite`、`gemini-3.8-flash`、`gemini-4-hydrogen`、`gemini-3.1-flash-lite`（均启用 `thinkingLevel` 极速低延迟）；
+  - 彻底清除已下架的 Gemini `1.x / 2.x`（含 `2.5`）及过期预览名；**修正新版 Google AI Studio `AQ.` Key 智能双端点路由**（所有 `AIza...` 与新版 `AQ....` Key 一律默认优先走 Google AI Studio `generativelanguage.googleapis.com/v1beta`，仅当纯 Vertex Express `AQ.` Key 遭遇 `401/403` 端点未启用时才自动回退至 `aiplatform.googleapis.com` 并按脱敏指纹记忆，彻底解决 AI Studio `AQ.` Key 误走 Vertex 报 `403 Agent Platform API disabled` 的问题）；优先 `gemini-3.5-flash-lite`、`gemini-3.8-flash`、`gemini-4-hydrogen`、`gemini-3.1-flash-lite`（均启用 `thinkingLevel` 极速低延迟）；
   - NVIDIA NIM 全面更新为欧美主流最新在役模型（默认 `meta/llama-4-scout-17b-16e-instruct`，另含 `nvidia/nemotron-3.5-lightning-30b-a3b`、`nvidia/nemotron-3-ultra-550b-a55b`、`google/gemma-4-31b-it`、`mistralai/mistral-large-3-675b-instruct-2512`、`meta/llama-3.3-70b-instruct`，自动迁移旧配置）；
   - Groq 语音默认切至极速 `whisper-large-v3-turbo`（快 3~4 倍，保留 `whisper-large-v3` 选项），翻译升级为 `openai/gpt-oss-20b → llama-3.3-70b-versatile → llama-3.1-8b-instant` 快切链。
 - **⚡ 全面提速（解决 Groq & Google Key 慢卡顿）**：

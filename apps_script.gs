@@ -1,5 +1,5 @@
 // ============================================================
-//  智能截图助手 Pro v2.4 — Google Apps Script
+//  智能截图助手 Pro v2.4.1 — Google Apps Script
 //
 //  部署方式：Extensions → Apps Script → 粘贴代码 → 部署为 Web 应用
 //  执行身份：以我自己身份执行
@@ -340,8 +340,8 @@ function doPost(e) {
     return jsonOutput_({
       status: "success",
       message: "上传成功",
-      version: "2.4",
-      scriptVersion: "2.4",
+      version: "2.4.1",
+      scriptVersion: "2.4.1",
       supportsMetricsRow: true,
       metricsRowWritten: optMetricsRow
     });
@@ -544,8 +544,111 @@ var VERTEX_EXPRESS_PROBE_MODELS_ = [
   "gemini-3.1-flash-lite"
 ];
 
+function isGoogleAqKey_(key) {
+  return /^AQ\.[0-9A-Za-z._=-]{20,}$/.test(String(key || "").trim());
+}
+
 function isVertexExpressKey_(key) {
-  return /^AQ\.[0-9A-Za-z._-]{20,}$/.test(String(key || "").trim());
+  return isGoogleAqKey_(key);
+}
+
+function isGoogleEndpointMismatchResp_(httpCode, rawText) {
+  if (httpCode !== 401 && httpCode !== 403 && httpCode !== 400) return false;
+  var lower = String(rawText || "").toLowerCase();
+  if (lower.indexOf("location is not supported") !== -1 || lower.indexOf("user location") !== -1) return false;
+  return (
+    lower.indexOf("has not been used in project") !== -1 ||
+    lower.indexOf("service_disabled") !== -1 ||
+    lower.indexOf("is disabled") !== -1 ||
+    lower.indexOf("api_key_service_blocked") !== -1 ||
+    lower.indexOf("access_token_type_unsupported") !== -1 ||
+    lower.indexOf("api keys are not supported") !== -1 ||
+    lower.indexOf("invalid authentication credentials") !== -1 ||
+    lower.indexOf("request had invalid authentication") !== -1 ||
+    lower.indexOf("aiplatform.googleapis.com") !== -1 ||
+    lower.indexOf("generativelanguage.googleapis.com") !== -1 ||
+    (httpCode === 401 && lower.indexOf("unauthenticated") !== -1) ||
+    (httpCode === 403 && lower.indexOf("permission_denied") !== -1)
+  );
+}
+
+function probeVertexExpressModelsRelay_(geminiKey) {
+  var reqs = [];
+  for (var idx = 0; idx < VERTEX_EXPRESS_PROBE_MODELS_.length; idx++) {
+    var m = VERTEX_EXPRESS_PROBE_MODELS_[idx];
+    var tc = m.indexOf("lite") !== -1 ? { thinkingLevel: "MINIMAL" } : { thinkingLevel: "LOW" };
+    reqs.push({
+      url: VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(m) + ":generateContent",
+      method: "post",
+      contentType: "application/json",
+      headers: {
+        "x-goog-api-key": geminiKey,
+        "Accept": "application/json"
+      },
+      payload: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        generationConfig: { maxOutputTokens: 4, thinkingConfig: tc }
+      }),
+      muteHttpExceptions: true
+    });
+  }
+
+  var resps = [];
+  if (typeof UrlFetchApp.fetchAll === "function") {
+    try {
+      resps = UrlFetchApp.fetchAll(reqs);
+    } catch (eAll) {
+      resps = [];
+    }
+  }
+  if (resps.length === 0) {
+    for (var i = 0; i < reqs.length; i++) {
+      try {
+        var singleResp = UrlFetchApp.fetch(reqs[i].url, reqs[i]);
+        resps.push(singleResp);
+        var sc = singleResp.getResponseCode();
+        if (sc >= 200 && sc < 300) break;
+        if (sc === 401 || sc === 403) break;
+      } catch (eSingle) {
+        resps.push(null);
+      }
+    }
+  }
+
+  var okModels = [];
+  var lastResp = null;
+  for (var j = 0; j < resps.length; j++) {
+    var r = resps[j];
+    if (!r) continue;
+    lastResp = r;
+    var code = r.getResponseCode();
+    if (code >= 200 && code < 300) {
+      okModels.push({
+        name: "models/" + VERTEX_EXPRESS_PROBE_MODELS_[j],
+        supportedGenerationMethods: ["generateContent"]
+      });
+    }
+  }
+  return { okModels: okModels, lastResp: lastResp };
+}
+
+function buildGeminiRelayResponse_(resp, endpointUsed) {
+  var httpCode = resp.getResponseCode();
+  var text = resp.getContentText() || "";
+  var parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {}
+  var ok = (httpCode >= 200 && httpCode < 300);
+  return jsonOutput_({
+    status: ok ? "success" : "error",
+    ok: ok,
+    httpCode: httpCode,
+    relayVersion: "2.4.1",
+    endpointUsed: endpointUsed || "studio",
+    data: parsed,
+    raw: parsed ? "" : text.substring(0, 300)
+  });
 }
 
 function handleGeminiTestRelay_(data) {
@@ -553,77 +656,19 @@ function handleGeminiTestRelay_(data) {
   if (!geminiKey) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 geminiKey" });
   }
-  if (isVertexExpressKey_(geminiKey)) {
-    var reqs = [];
-    for (var idx = 0; idx < VERTEX_EXPRESS_PROBE_MODELS_.length; idx++) {
-      var m = VERTEX_EXPRESS_PROBE_MODELS_[idx];
-      var tc = m.indexOf("lite") !== -1 ? { thinkingLevel: "MINIMAL" } : { thinkingLevel: "LOW" };
-      reqs.push({
-        url: VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(m) + ":generateContent",
-        method: "post",
-        contentType: "application/json",
-        headers: {
-          "x-goog-api-key": geminiKey,
-          "Accept": "application/json"
-        },
-        payload: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: "hi" }] }],
-          generationConfig: { maxOutputTokens: 4, thinkingConfig: tc }
-        }),
-        muteHttpExceptions: true
-      });
-    }
+  var reqEp = (data && (data.endpoint === "studio" || data.endpoint === "vertex")) ? data.endpoint : "";
 
-    var resps = [];
-    if (typeof UrlFetchApp.fetchAll === "function") {
-      try {
-        resps = UrlFetchApp.fetchAll(reqs);
-      } catch (eAll) {
-        resps = [];
-      }
+  if (reqEp === "vertex") {
+    var vp = probeVertexExpressModelsRelay_(geminiKey);
+    if (vp.okModels.length > 0) {
+      return jsonOutput_({ status: "success", relayVersion: "2.4.1", endpointUsed: "vertex", httpCode: 200, ok: true, data: { models: vp.okModels } });
     }
-    if (resps.length === 0) {
-      for (var i = 0; i < reqs.length; i++) {
-        try {
-          var singleResp = UrlFetchApp.fetch(reqs[i].url, reqs[i]);
-          resps.push(singleResp);
-          var sc = singleResp.getResponseCode();
-          if (sc >= 200 && sc < 300) break;
-          if (sc === 401 || sc === 403) break;
-        } catch (eSingle) {
-          resps.push(null);
-        }
-      }
-    }
-
-    var okModels = [];
-    var lastResp = null;
-    for (var j = 0; j < resps.length; j++) {
-      var r = resps[j];
-      if (!r) continue;
-      lastResp = r;
-      var code = r.getResponseCode();
-      if (code >= 200 && code < 300) {
-        okModels.push({
-          name: "models/" + VERTEX_EXPRESS_PROBE_MODELS_[j],
-          supportedGenerationMethods: ["generateContent"]
-        });
-      }
-    }
-    if (okModels.length > 0) {
-      return jsonOutput_({
-        status: "success",
-        relayVersion: "2.4",
-        ok: true,
-        httpCode: 200,
-        data: { models: okModels }
-      });
-    }
-    return lastResp
-      ? buildGroqRelayResponse_(lastResp)
-      : jsonOutput_({ status: "error", relayVersion: "2.4", httpCode: 404, ok: false, message: "未探测到可用 Vertex Express 模型" });
+    return vp.lastResp
+      ? buildGeminiRelayResponse_(vp.lastResp, "vertex")
+      : jsonOutput_({ status: "error", relayVersion: "2.4.1", endpointUsed: "vertex", httpCode: 404, ok: false, message: "未探测到可用 Vertex Express 模型" });
   }
 
+  // 所有 Key（含新版 Google AI Studio AQ. Key）默认一律优先探测 generativelanguage.googleapis.com
   var resp = UrlFetchApp.fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", {
     method: "get",
     headers: {
@@ -632,7 +677,17 @@ function handleGeminiTestRelay_(data) {
     },
     muteHttpExceptions: true
   });
-  return buildGroqRelayResponse_(resp);
+  var code = resp.getResponseCode();
+  if (code >= 200 && code < 300) {
+    return buildGeminiRelayResponse_(resp, "studio");
+  }
+  if (!reqEp && isGoogleAqKey_(geminiKey) && isGoogleEndpointMismatchResp_(code, resp.getContentText() || "")) {
+    var fallbackProbe = probeVertexExpressModelsRelay_(geminiKey);
+    if (fallbackProbe.okModels.length > 0) {
+      return jsonOutput_({ status: "success", relayVersion: "2.4.1", endpointUsed: "vertex", httpCode: 200, ok: true, data: { models: fallbackProbe.okModels } });
+    }
+  }
+  return buildGeminiRelayResponse_(resp, "studio");
 }
 
 function handleGeminiGenerateRelay_(data) {
@@ -729,10 +784,10 @@ function handleGeminiGenerateRelay_(data) {
     }
   }
 
-  var url = isVertexExpressKey_(geminiKey)
-    ? (VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(rawModel) + ":generateContent")
-    : ("https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(rawModel) + ":generateContent");
-  var resp = UrlFetchApp.fetch(url, {
+  var reqEp = (data && (data.endpoint === "studio" || data.endpoint === "vertex")) ? data.endpoint : "";
+  var studioUrl = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(rawModel) + ":generateContent";
+  var vertexUrl = VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(rawModel) + ":generateContent";
+  var fetchOpts = {
     method: "post",
     contentType: "application/json",
     headers: {
@@ -741,8 +796,25 @@ function handleGeminiGenerateRelay_(data) {
     },
     payload: JSON.stringify(cleanPayload),
     muteHttpExceptions: true
-  });
-  return buildGroqRelayResponse_(resp);
+  };
+
+  if (reqEp === "vertex") {
+    var vResp = UrlFetchApp.fetch(vertexUrl, fetchOpts);
+    return buildGeminiRelayResponse_(vResp, "vertex");
+  }
+
+  var sResp = UrlFetchApp.fetch(studioUrl, fetchOpts);
+  var sCode = sResp.getResponseCode();
+  if (sCode >= 200 && sCode < 300) {
+    return buildGeminiRelayResponse_(sResp, "studio");
+  }
+  if (!reqEp && isGoogleAqKey_(geminiKey) && isGoogleEndpointMismatchResp_(sCode, sResp.getContentText() || "")) {
+    var altResp = UrlFetchApp.fetch(vertexUrl, fetchOpts);
+    if (altResp.getResponseCode() >= 200 && altResp.getResponseCode() < 300) {
+      return buildGeminiRelayResponse_(altResp, "vertex");
+    }
+  }
+  return buildGeminiRelayResponse_(sResp, "studio");
 }
 
 function handleNvidiaTestRelay_(data) {
@@ -832,7 +904,7 @@ function buildGroqRelayResponse_(resp) {
     status: ok ? "success" : "error",
     ok: ok,
     httpCode: httpCode,
-    relayVersion: "2.4",
+    relayVersion: "2.4.1",
     data: parsed,
     raw: parsed ? "" : text.substring(0, 300)
   });
