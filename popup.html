@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <style>
@@ -135,7 +135,7 @@
     <div class="form-group">
       <label>GAS 部署链接（Web App URL，以 /exec 结尾）</label>
       <input type="text" id="gas-url" class="form-control" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" spellcheck="false">
-      <div class="tip">⚡ 填好即可直接使用；更新新版 apps_script.gs 后还能兼作 Groq VPN 稳定中转</div>
+      <div class="tip">⚡ 填好即可直接使用；更新新版 apps_script.gs 后还能兼作 Gemini / NVIDIA / Groq 三引擎 VPN 稳定中转</div>
     </div>
     <div class="form-group">
       <label>谷歌表格 ID 或完整链接</label>
@@ -158,7 +158,7 @@
     <div class="gcp-json-box" style="background:#f7f8fa;border:1px dashed #ccd0d5;border-radius:6px;padding:10px;margin-top:6px;">
       <div id="sa-empty-view">
         <div style="font-size:11px;color:#65676b;margin-bottom:8px;line-height:1.45;">
-          普通公开文档<b>无需配置</b>；仅当目标 Google 表格或网盘因含其他内容处于<b>受限状态</b>时，导入对应高低配 GCP 服务账号 JSON 即可顺畅读写。
+          普通公开文档<b>无需配置</b>；仅当目标 Google 表格或网盘因含其他内容处于<b>受限状态</b>时，导入对应 GCP 服务账号 JSON 即可顺畅读写。
         </div>
         <div style="display:flex;gap:6px;">
           <label class="btn-sm green" style="cursor:pointer;margin:0;display:inline-block;text-align:center;">
@@ -269,35 +269,38 @@
         </div>
         <div class="form-group">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:3px;">
-            <label style="margin-bottom:0;">🟢 Gemini 模型（默认自动优先 3.x Flash-Lite 极速档）</label>
+            <label style="margin-bottom:0;">🟢 Gemini 模型（默认自动优先最新极速档）</label>
             <button type="button" class="ocr-reset" id="sync-gemini-models-btn">🔄 同步最新模型</button>
           </div>
           <select id="gemini-model" class="form-control">
-            <option value="auto" selected>✨ 自动优先极速 Flash-Lite（推荐）</option>
+            <option value="auto" selected>✨ 自动优先极速 Flash-Lite / Gemini 4（推荐）</option>
             <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（最新极速推荐 · MINIMAL）</option>
-            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（稳定极速 Lite · MINIMAL）</option>
-            <option value="gemini-flash-lite-latest">gemini-flash-lite-latest（最新 Lite 别名 · MINIMAL）</option>
-            <option value="gemini-3.8-flash">gemini-3.8-flash（标准旗舰 · LOW）</option>
-            <option value="gemini-3.5-flash">gemini-3.5-flash（标准版 · LOW）</option>
-            <option value="gemini-flash-latest">gemini-flash-latest（最新标准别名 · LOW）</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash（最新 3.8 标准 · LOW）</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen（Gemini 4 均衡主力 · LOW）</option>
+            <option value="gemini-4-neon">gemini-4-neon（Gemini 4 高精度 · LOW）</option>
+            <option value="gemini-3.5-flash">gemini-3.5-flash（稳定标准版 · LOW）</option>
+            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite（经典轻量 · MINIMAL）</option>
+            <option value="gemini-flash-lite-latest">gemini-flash-lite-latest（AI Studio 滚动 Lite 别名）</option>
+            <option value="gemini-flash-latest">gemini-flash-latest（AI Studio 滚动标准别名）</option>
           </select>
-          <div class="tip" id="gemini-models-sync-tip">每 12 小时自动从 Google 同步最新在役模型，自动屏蔽下架旧代。</div>
+          <div class="tip" id="gemini-models-sync-tip">每 12 小时自动从 Google 同步最新在役模型，自动屏蔽已下架旧代（1.x / 2.x）。</div>
         </div>
         <div class="form-group">
-          <label>💚 NVIDIA 翻译模型</label>
+          <label>💚 NVIDIA NIM 翻译模型（欧美主流在役模型）</label>
           <select id="nvidia-model" class="form-control">
-            <option value="meta/llama-3.3-70b-instruct" selected>meta/llama-3.3-70b-instruct（推荐）</option>
-            <option value="qwen/qwen2.5-72b-instruct">qwen/qwen2.5-72b-instruct（中文佳）</option>
-            <option value="deepseek-ai/deepseek-v3.2">deepseek-ai/deepseek-v3.2</option>
-            <option value="google/gemma-3-27b-it">google/gemma-3-27b-it</option>
-            <option value="mistralai/mistral-large-2-instruct">mistralai/mistral-large-2-instruct</option>
+            <option value="meta/llama-4-scout-17b-16e-instruct" selected>meta/llama-4-scout-17b-16e-instruct（Llama 4 极速推荐）</option>
+            <option value="nvidia/nemotron-3.5-lightning-30b-a3b">nvidia/nemotron-3.5-lightning-30b-a3b（Nemotron 3.5 闪电）</option>
+            <option value="nvidia/nemotron-3-ultra-550b-a55b">nvidia/nemotron-3-ultra-550b-a55b（Nemotron 3 旗舰）</option>
+            <option value="google/gemma-4-31b-it">google/gemma-4-31b-it（Google Gemma 4 多语种）</option>
+            <option value="mistralai/mistral-large-3-675b-instruct-2512">mistralai/mistral-large-3-675b-instruct-2512（Mistral Large 3）</option>
+            <option value="meta/llama-3.3-70b-instruct">meta/llama-3.3-70b-instruct（Llama 3.3 经典兼容）</option>
           </select>
         </div>
         <div class="form-group">
           <label>⚡ 备选 Groq Whisper 模型（仅使用 Groq 语音时生效）</label>
           <select id="opt-speech-model" class="form-control">
-            <option value="whisper-large-v3" selected>Whisper Large v3（高精度，推荐）</option>
-            <option value="whisper-large-v3-turbo">Whisper Large v3 Turbo（极速）</option>
+            <option value="whisper-large-v3-turbo" selected>Whisper Large v3 Turbo（极速推荐，快 3~4 倍）</option>
+            <option value="whisper-large-v3">Whisper Large v3（罕见小语种高精度）</option>
           </select>
         </div>
         <div class="form-group">
@@ -438,7 +441,7 @@
     <div class="tip">语音识别自动优先使用 Key 池中的 <b>Google Gemini</b>（马达加斯加语等小语种一步出原文与译文），仅填 Groq Key 时自动使用 Groq Whisper；录制自动保音防幻觉、切视频防串台。</div>
 
     <div class="cache-row">
-      <span id="stt-cache-info" style="font-size:11px;color:#4b4f56;">🧹 本地台词缓存：0 条（7 天自动过期）</span>
+      <span id="stt-cache-info" style="font-size:11px;color:#4b4f56;">🧹 本地台词缓存：0 条（最多 30 条 / 7 天自动过期）</span>
       <button class="btn-copy" id="clear-stt-cache-btn" type="button">清空缓存</button>
     </div>
   </div>

@@ -2,8 +2,9 @@
 //  智能截图助手 Pro v2.4 — 页面交互与视频音频引擎（零密钥暴露加固版）
 // ============================================================
 
-const STT_CACHE_MAX_ENTRIES = 50;
+const STT_CACHE_MAX_ENTRIES = 30;
 const STT_CACHE_TTL_MS      = 7 * 24 * 60 * 60 * 1000; // 7 天过期
+const DEFAULT_CATEGORIES    = ["默认", "灵感素材", "竞品分析", "视频剪辑"];
 
 if (!window.fbsHasRun) {
   window.fbsHasRun = true;
@@ -14,9 +15,11 @@ if (!window.fbsHasRun) {
 const fbsState = {
   lastActionTime: 0,
   activeModalCleanup: null,
+  activeLightboxCleanup: null,
   ocrCache: new Map(), // imgFingerprint -> { text, zh, ocrRemain }
   speechTask: {
     active: false,
+    token: 0,
     cacheKey: "",
     listeners: []
   }
@@ -135,21 +138,26 @@ function createBarBtn(icon, tip, handler) {
   return btn;
 }
 
-// ── 拖拽 ──────────────────────────────────────────────────────
+// ── 拖拽（使用 addEventListener，避免覆盖宿主网页全局 mouse 事件）────────
 function makeElementDraggable(elm, handle) {
   let pos2 = 0, pos4 = 0;
-  handle.onmousedown = function(e) {
+  handle.addEventListener("mousedown", function(e) {
     e.preventDefault();
     pos4 = e.clientY;
-    document.onmouseup   = () => { document.onmouseup = null; document.onmousemove = null; };
-    document.onmousemove = function(ev) {
+    const onMove = (ev) => {
       ev.preventDefault();
       pos2 = pos4 - ev.clientY;
       pos4 = ev.clientY;
       const t = Math.max(10, Math.min(elm.offsetTop - pos2, window.innerHeight - 150));
       elm.style.top = t + "px";
     };
-  };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
 }
 
 // ── 视频查找（视口真实可见交集面积 + 屏幕居中优先，严禁抓取屏幕外预加载视频）──
@@ -198,14 +206,15 @@ function findActiveVideo() {
 
     const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
     const hasSrc = Boolean(v.currentSrc || v.src || v.readyState >= 1);
+    const areaFraction = Math.min(visArea / (vw * vh), 1);
 
-    // 综合权重：正在播放最高优先，其次是可见面积占比与屏幕居中程度
+    // 综合权重：正在播放按视口面积加权（防角落静音小广告抢占主视频），结合可见占比与居中度
     const score =
-      (isPlaying ? 1000 : 0) +
+      (isPlaying ? (220 + areaFraction * 780) : 0) +
       (hasSrc ? 100 : 0) +
       visibleRatio * 300 +
       centerBonus * 250 +
-      Math.min(visArea / (vw * vh), 1) * 200;
+      areaFraction * 260;
 
     if (score > bestScore) {
       bestScore = score;
@@ -225,24 +234,30 @@ function formatCompactNumber(num) {
   return n.toLocaleString("en-US");
 }
 
+const METRIC_UNIT_RE_SRC = "(?:mil|mio|rb|jt|тыс|млн|천|만|[KkMmBb万萬億亿千])(?![a-zA-Z\\u00C0-\\u024F])";
+const METRIC_TOKEN_RE    = new RegExp("(\\d+(?:[.,]\\d+|\\s\\d{3})*(?:\\s*" + METRIC_UNIT_RE_SRC + ")?)", "i");
+const PURE_COUNT_RE      = new RegExp("^\\d+(?:[.,]\\d+|\\s\\d{3})*(?:\\s*" + METRIC_UNIT_RE_SRC + ")?$", "i");
+
 function normalizeMetricToken(raw) {
   if (raw == null) return "";
-  const s = String(raw).replace(/\u00a0/g, " ").trim();
+  let s = String(raw).replace(/\u00a0/g, " ").trim();
   if (!s) return "";
-  // 排除时间格式（如 00:36）或日期格式（如 2026-12-19）
+  // 排除独立时间格式（如 00:36）或日期格式（如 2026-12-19），并剔除句中嵌入的时间/日期
   if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(s) || /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(s)) return "";
-  const m = s.match(/(\d+(?:[.,\s]\d+)*(?:\s*(?:[KkMmBb万億亿千]|mil|mio|rb|jt|тыс|млн|천|만))?)/i);
+  s = s.replace(/\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b/g, " ").replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, " ").trim();
+  if (!s) return "";
+  const m = s.match(METRIC_TOKEN_RE);
   if (!m || !m[1]) return "";
-  const tok = m[1].replace(/\s+([KkMmBb万億亿千])/g, "$1").trim();
+  const tok = m[1].replace(/\s+([KkMmBb万萬億亿千])(?![a-zA-Z\u00C0-\u024F])/g, "$1").trim();
   if (!/\d/.test(tok)) return "";
   return tok;
 }
 
 function isPureCountText(str) {
   const s = (str || "").replace(/\u00a0/g, " ").trim();
-  if (!s || s.length > 20) return false;
+  if (!s || s.length > 22) return false;
   if (/^\d{1,2}:\d{2}/.test(s) || /^\d{4}[-/.]/.test(s)) return false;
-  return /^\d+(?:[.,\s]\d+)*(?:\s*(?:[KkMmBb万億亿千]|mil|mio|rb|jt|тыс|млн|천|만))?$/i.test(s);
+  return PURE_COUNT_RE.test(s);
 }
 
 function formatMetricsSummary(m) {
@@ -257,11 +272,16 @@ function formatMetricsSummary(m) {
 
 function countVisibleVideosIn(el) {
   if (!el || !el.querySelectorAll) return 0;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 1;
   let cnt = 0;
   const vids = el.querySelectorAll("video");
   for (const v of vids) {
-    const r = v.getBoundingClientRect ? v.getBoundingClientRect() : { width: 100, height: 100 };
-    if (r.width >= 40 && r.height >= 40) cnt++;
+    const r = v.getBoundingClientRect ? v.getBoundingClientRect() : { left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 };
+    if (r.width < 40 || r.height < 40) continue;
+    const visW = Math.min(vw, r.right) - Math.max(0, r.left);
+    const visH = Math.min(vh, r.bottom) - Math.max(0, r.top);
+    if (visW > 0 && visH > 0) cnt++;
   }
   return cnt;
 }
@@ -273,16 +293,11 @@ function findScopedVideoContainer(video, selectorHint) {
   }
   let cur = video ? video.parentElement : null;
   let best = cur || document;
-  for (let depth = 0; depth < 12 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+  // FB Reels / IG Reels 的 <video> 与右侧互动栏常相隔 14~20 层容器
+  for (let depth = 0; depth < 22 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
     const visVids = countVisibleVideosIn(cur);
     if (visVids > 2) break;
     best = cur;
-    if (cur.querySelector && cur.querySelector('[aria-label], [data-e2e*="count"]')) {
-      const buttons = cur.querySelectorAll('[role="button"], button, [data-e2e*="count"]');
-      if (buttons.length >= 3) {
-        best = cur;
-      }
-    }
     cur = cur.parentElement;
   }
   return best || document;
@@ -303,27 +318,62 @@ function readAdjacentCountNearButton(btn) {
     }
   }
 
-  // 3. 按钮正下方或紧邻兄弟元素（FB Reels / IG Reels 常见结构）
-  const nextSib = btn.nextElementSibling;
-  if (nextSib) {
-    const t = (nextSib.textContent || "").trim();
-    if (t && isPureCountText(t)) return normalizeMetricToken(t);
-  }
-  const parent = btn.parentElement;
-  if (parent) {
-    const pChildren = Array.from(parent.children || []);
-    for (const ch of pChildren) {
-      if (ch === btn) continue;
-      const t = (ch.textContent || "").trim();
+  // 3. 向上最多 4 层查找紧邻数字兄弟节点（适配 FB Reels / IG Reels 深层嵌套结构，且绝不跨过其他按钮）
+  let cur = btn;
+  for (let level = 0; level < 4 && cur && cur !== document.body; level++) {
+    const nextSib = cur.nextElementSibling;
+    if (nextSib && !(nextSib.querySelector && nextSib.querySelector('[role="button"], button'))) {
+      const t = (nextSib.textContent || "").trim();
       if (t && isPureCountText(t)) return normalizeMetricToken(t);
     }
-    const parentNext = parent.nextElementSibling;
-    if (parentNext) {
-      const t = (parentNext.textContent || "").trim();
-      if (t && isPureCountText(t)) return normalizeMetricToken(t);
+    const parent = cur.parentElement;
+    if (!parent || parent === document.body) break;
+    const siblingBtns = parent.querySelectorAll ? parent.querySelectorAll('[role="button"], button') : [];
+    if (siblingBtns.length <= 2) {
+      for (const ch of Array.from(parent.children || [])) {
+        if (ch === cur) continue;
+        if (ch.querySelector && ch.querySelector('[role="button"], button')) continue;
+        const t = (ch.textContent || "").trim();
+        if (t && isPureCountText(t)) return normalizeMetricToken(t);
+      }
     }
+    cur = parent;
   }
   return "";
+}
+
+function extractBalancedJsonObjectNear(text, anchorIdx) {
+  if (!text || anchorIdx < 0) return "";
+  let start = -1;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  const searchBackLimit = Math.max(0, anchorIdx - 600);
+  for (let i = anchorIdx; i >= searchBackLimit; i--) {
+    const ch = text[i];
+    if (ch === "{") {
+      start = i;
+      break;
+    }
+  }
+  if (start === -1) return "";
+  const maxEnd = Math.min(text.length, start + 30000);
+  for (let i = start; i < maxEnd; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+    } else {
+      if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) return text.slice(start, i + 1);
+      }
+    }
+  }
+  return text.slice(start, Math.min(text.length, start + 4000));
 }
 
 function extractYouTubeMetrics(video) {
@@ -336,10 +386,11 @@ function extractYouTubeMetrics(video) {
       document.querySelector("ytd-reel-video-renderer[is-active]") ||
       document;
 
-    const pickFromScope = (sels) => {
+    const pickFromScope = (sels, filterFn) => {
       for (const s of sels) {
         const els = scope.querySelectorAll ? scope.querySelectorAll(s) : [];
         for (const el of els) {
+          if (filterFn && !filterFn(el)) continue;
           const tok = normalizeMetricToken(el.textContent) || normalizeMetricToken(el.getAttribute && el.getAttribute("aria-label"));
           if (tok) return tok;
         }
@@ -361,14 +412,19 @@ function extractYouTubeMetrics(video) {
       "#comments-button span"
     ]);
 
-    // Shorts 播放量：先查 DOM，再查当前视频匹配的页面元数据
+    // Shorts 播放量：排除含 comment/reply/评论/留言 的按钮标签（避免误抓 "View 123 comments"）
     res.views = pickFromScope([
       "#factoids .factoid-value",
       '[aria-label*="view" i]',
       '[aria-label*="观看"]',
       '[aria-label*="觀看"]'
-    ]);
+    ], (el) => {
+      const lbl = ((el.getAttribute && el.getAttribute("aria-label")) || el.textContent || "").trim();
+      if (/(?:comment|repl|评论|評論|留言|chat|like|赞|讚)/i.test(lbl)) return false;
+      return true;
+    });
   } else {
+    const watchRoot = document.querySelector("ytd-watch-flexy:not([hidden])") || document;
     const viewSel = [
       "ytd-watch-metadata #info span.bold:first-child",
       "ytd-video-view-count-renderer span.view-count",
@@ -376,7 +432,7 @@ function extractYouTubeMetrics(video) {
       "#description-inline-expander #info span"
     ];
     for (const s of viewSel) {
-      const els = document.querySelectorAll(s);
+      const els = watchRoot.querySelectorAll(s);
       for (const el of els) {
         const t = (el.textContent || "").trim();
         if (/(view|观看|觀看|visualizaci|vues|視聴|조회|просмотр|aufruf)/i.test(t) || isPureCountText(t)) {
@@ -393,7 +449,7 @@ function extractYouTubeMetrics(video) {
       "like-button-view-model button"
     ];
     for (const s of likeSel) {
-      const el = document.querySelector(s);
+      const el = watchRoot.querySelector(s);
       if (el) {
         const tok = normalizeMetricToken(el.textContent) || normalizeMetricToken(el.getAttribute && el.getAttribute("aria-label"));
         if (tok) { res.likes = tok; break; }
@@ -402,10 +458,11 @@ function extractYouTubeMetrics(video) {
 
     const cmtSel = [
       "ytd-comments-header-renderer #count .count-text",
+      "ytd-comments-entry-point-header-renderer #comment-count",
       "#comments #count yt-formatted-string"
     ];
     for (const s of cmtSel) {
-      const el = document.querySelector(s);
+      const el = watchRoot.querySelector(s);
       if (el) {
         const tok = normalizeMetricToken(el.textContent);
         if (tok) { res.comments = tok; break; }
@@ -429,15 +486,17 @@ function extractYouTubeMetrics(video) {
 
 function extractTikTokMetrics(video) {
   const res = { views: "", likes: "", comments: "", shares: "" };
+  const isDetailPage = /\/video\/\d+/.test(location.pathname);
   const scope = findScopedVideoContainer(
     video,
     '[data-e2e="recommend-list-item-container"], [data-e2e="browse-video"], [class*="DivItemContainer"], [class*="DivBrowserModeContainer"]'
   );
+  const searchRoots = isDetailPage ? [scope, document] : [scope];
 
   const pick = (sels) => {
-    for (const root of [scope, document]) {
+    for (const root of searchRoots) {
       for (const s of sels) {
-        const el = root.querySelector ? root.querySelector(s) : null;
+        const el = root && root.querySelector ? root.querySelector(s) : null;
         if (el) {
           const tok = normalizeMetricToken(el.textContent);
           if (tok) return tok;
@@ -452,14 +511,15 @@ function extractTikTokMetrics(video) {
   res.shares   = pick(['[data-e2e="share-count"]', '[data-e2e="browse-share-count"]']);
   res.views    = pick(['[data-e2e="video-views"]']);
 
-  // 兜底：从 TikTok 页面内嵌 JSON 中按当前 videoId 精准读取 playCount / diggCount / commentCount / shareCount
+  // 兜底：从 TikTok 页面内嵌 JSON 中按当前 videoId 精准提取平衡对象，避免跨视频串数
   const vidId = extractUniqueVideoIdFromUrl(location.href);
   if (vidId && (!res.views || !res.likes || !res.comments || !res.shares)) {
     const scriptEl = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__") || document.getElementById("SIGI_STATE");
     const rawJson = scriptEl ? (scriptEl.textContent || "") : "";
     if (rawJson && rawJson.includes(vidId)) {
-      const idx = rawJson.indexOf(`"${vidId}"`);
-      const slice = idx >= 0 ? rawJson.slice(idx, idx + 4000) : "";
+      let idx = rawJson.indexOf(`"id":"${vidId}"`);
+      if (idx === -1) idx = rawJson.indexOf(`"${vidId}"`);
+      const slice = idx >= 0 ? extractBalancedJsonObjectNear(rawJson, idx) : "";
       const grabNum = (field) => {
         const m = slice.match(new RegExp(`"${field}"\\s*:\\s*(\\d+)`));
         return m ? formatCompactNumber(parseInt(m[1], 10)) : "";
@@ -480,12 +540,19 @@ function extractFacebookMetrics(video) {
   const LIKE_RE    = /^(?:like|unlike|赞|讚|取消赞|取消讚|me gusta|j['’]aime|gefällt mir|curtir|suka|mi piace)(?:$|\s|[\d:：,，·])|(\d.*(?:likes?|赞|讚|次心情|reactions?))/i;
   const COMMENT_RE = /^(?:comment|leave a comment|评论|評論|留言|comentar|commenter|kommentieren|komentar)(?:$|\s|[\d:：,，·])|(\d.*(?:comments?|条评论|條評論|則留言|评论|評論|留言|comentarios?|commentaires?))/i;
   const SHARE_RE   = /^(?:share|send|分享|转发|轉發|compartir|partager|teilen|bagikan)(?:$|\s|[\d:：,，·])|(\d.*(?:shares?|次分享|次转发|次轉發|分享|veces compartido|partages?))/i;
-  const VIEW_TEXT_RE = /(\d+(?:[.,\s]\d+)*(?:\s*[KkMmBb万億亿])?)\s*(?:次播放|次观看|次觀看|播放|views?|plays?|visualizaciones?|vues?|aufrufe|visualizações|tayangan)/i;
-  const CMT_TEXT_RE  = /(\d+(?:[.,\s]\d+)*(?:\s*[KkMmBb万億亿])?)\s*(?:条评论|條評論|則留言|评论|留言|comments?|comentarios?|commentaires?)/i;
-  const SHR_TEXT_RE  = /(\d+(?:[.,\s]\d+)*(?:\s*[KkMmBb万億亿])?)\s*(?:次分享|次转发|次轉發|分享|shares?|veces compartido|partages?)/i;
+  const NUM_SRC    = "(\\d+(?:[.,]\\d+|\\s\\d{3})*(?:\\s*(?:mil|mio|rb|jt|[KkMmBb万萬億亿千])(?![a-zA-Z\\u00C0-\\u024F]))?)";
+  const VIEW_TEXT_RE = new RegExp(NUM_SRC + "\\s*(?:次播放|次观看|次觀看|播放|views?|plays?|visualizaciones?|vues?|aufrufe|visualizações|tayangan)", "i");
+  const LIKE_TEXT_RE = new RegExp(NUM_SRC + "\\s*(?:次赞|个赞|個讚|次心情|讚|赞|likes?|reactions?|me gusta|j['’]aime)", "i");
+  const CMT_TEXT_RE  = new RegExp(NUM_SRC + "\\s*(?:条评论|條評論|則留言|评论|評論|留言|comments?|comentarios?|commentaires?)", "i");
+  const SHR_TEXT_RE  = new RegExp(NUM_SRC + "\\s*(?:次分享|次转发|次轉發|分享|shares?|veces compartido|partages?)", "i");
+
+  const isInsideCommentItem = (el) => Boolean(
+    el && el.closest && el.closest('[aria-label*="Comment by" i], [aria-label*="的评论"], [aria-label*="的留言"], [aria-label*="Reply by" i]')
+  );
 
   const buttons = scope.querySelectorAll ? scope.querySelectorAll('[aria-label]') : [];
   for (const el of buttons) {
+    if (isInsideCommentItem(el)) continue;
     const label = (el.getAttribute("aria-label") || "").trim();
     if (!label) continue;
 
@@ -501,15 +568,20 @@ function extractFacebookMetrics(video) {
     }
   }
 
-  // 文本扫描补全（播放量、Feed 底部 "123 条评论 · 45 次分享 · 1.2万次播放"）
+  // 文本扫描补全（播放量、Feed/Reels 底部互动行）
   const textNodes = scope.querySelectorAll ? scope.querySelectorAll("span, div, a") : [];
   for (const el of textNodes) {
+    if (isInsideCommentItem(el)) continue;
     if (el.children && el.children.length > 2) continue;
     const t = (el.textContent || "").trim();
-    if (!t || t.length > 60) continue;
+    if (!t || t.length > 64) continue;
     if (!res.views) {
       const vm = t.match(VIEW_TEXT_RE);
       if (vm && vm[1]) res.views = normalizeMetricToken(vm[1]);
+    }
+    if (!res.likes) {
+      const lm = t.match(LIKE_TEXT_RE);
+      if (lm && lm[1]) res.likes = normalizeMetricToken(lm[1]);
     }
     if (!res.comments) {
       const cm = t.match(CMT_TEXT_RE);
@@ -522,6 +594,52 @@ function extractFacebookMetrics(video) {
     if (res.views && res.likes && res.comments && res.shares) break;
   }
 
+  // 强力兜底：扫描 Facebook Relay 内嵌 JSON（按当前 Reel/Video ID 精准匹配 play_count / reaction_count / comment_count / share_count）
+  const vidId = extractUniqueVideoIdFromUrl(location.href);
+  if (vidId && (!res.views || !res.likes || !res.comments || !res.shares)) {
+    const scripts = document.querySelectorAll('script[type="application/json"]');
+    for (const sc of scripts) {
+      const txt = sc.textContent || "";
+      if (!txt || txt.length > 1800000 || !txt.includes(vidId)) continue;
+      let searchPos = 0;
+      let scanned = 0;
+      while (scanned < 6) {
+        const idx = txt.indexOf(vidId, searchPos);
+        if (idx === -1) break;
+        scanned++;
+        searchPos = idx + vidId.length;
+        const win = txt.slice(Math.max(0, idx - 1500), Math.min(txt.length, idx + 8000));
+        if (!/(?:reaction_count|play_count|video_view_count|comment_count|share_count|unified_reactors|total_comment_count)/.test(win)) {
+          continue;
+        }
+        const pickJsonNum = (re) => {
+          const m = win.match(re);
+          if (!m || !m[1]) return "";
+          const n = parseInt(m[1], 10);
+          return Number.isFinite(n) && n > 0 ? formatCompactNumber(n) : "";
+        };
+        if (!res.views) {
+          res.views = pickJsonNum(/"(?:play_count|video_view_count|view_count|fb_play_count)"\s*:\s*(\d+)/);
+        }
+        if (!res.likes) {
+          res.likes = pickJsonNum(/"(?:reaction_count|unified_reactors|likers|reactors)"\s*:\s*\{\s*"count"\s*:\s*(\d+)/) ||
+            pickJsonNum(/"i18n_reaction_count"\s*:\s*"([^"]{1,16})"/) ||
+            pickJsonNum(/"like_count"\s*:\s*(\d+)/);
+        }
+        if (!res.comments) {
+          res.comments = pickJsonNum(/"(?:total_comment_count|comment_count|comments_count)"\s*:\s*(\d+)/) ||
+            pickJsonNum(/"comments"\s*:\s*\{\s*"total_count"\s*:\s*(\d+)/);
+        }
+        if (!res.shares) {
+          res.shares = pickJsonNum(/"(?:share_count|reshares_count)"\s*:\s*(\d+)/) ||
+            pickJsonNum(/"(?:share_count|reshares)"\s*:\s*\{\s*"count"\s*:\s*(\d+)/);
+        }
+        if (res.views && res.likes && res.comments && res.shares) break;
+      }
+      if (res.views && res.likes && res.comments && res.shares) break;
+    }
+  }
+
   return res;
 }
 
@@ -529,8 +647,8 @@ function extractInstagramMetrics(video) {
   const res = { views: "", likes: "", comments: "", shares: "" };
   const scope = findScopedVideoContainer(video, 'article, [role="dialog"]');
 
-  const LIKE_SVG_RE    = /^(like|unlike|赞|取消赞|讚|取消讚|me gusta|j['’]aime|gefällt mir|curtir|suka)$/i;
-  const COMMENT_SVG_RE = /^(comment|评论|評論|留言|comentar|commenter|kommentieren|komentar)$/i;
+  const LIKE_SVG_RE    = /^(like|unlike|赞|取消赞|讚|取消讚|說讚|取消說讚|me gusta|j['’]aime|gefällt mir|curtir|suka)$/i;
+  const COMMENT_SVG_RE = /^(comment|评论|評論|留言|回應|comentar|commenter|kommentieren|komentar)$/i;
   const SHARE_SVG_RE   = /^(share|share post|send|direct|分享|转发|轉發|发送|傳送|compartir|partager|teilen|bagikan)$/i;
 
   const svgs = scope.querySelectorAll ? scope.querySelectorAll("svg[aria-label]") : [];
@@ -547,10 +665,11 @@ function extractInstagramMetrics(video) {
     }
   }
 
-  // 文本扫描补全（常规贴文的点赞/查看全部 X 条评论/播放量）
-  const LIKE_TXT_RE = /(\d+(?:[.,\s]\d+)*(?:\s*[KkMmBb万億亿])?)\s*(?:次赞|个赞|個讚|likes?|me gusta|j['’]aime)/i;
-  const CMT_TXT_RE  = /(?:查看全部|view all|ver los|voir les)?\s*(\d+(?:[.,\s]\d+)*(?:\s*[KkMmBb万億亿])?)\s*(?:条评论|條評論|則留言|comments?|comentarios?|commentaires?)/i;
-  const VIEW_TXT_RE = /(\d+(?:[.,\s]\d+)*(?:\s*[KkMmBb万億亿])?)\s*(?:次播放|次观看|次觀看|views?|plays?)/i;
+  // 文本扫描补全（支持简/繁体中文、英文及主流多语种）
+  const NUM_SRC     = "(\\d+(?:[.,]\\d+|\\s\\d{3})*(?:\\s*(?:mil|mio|rb|jt|[KkMmBb万萬億亿千])(?![a-zA-Z\\u00C0-\\u024F]))?)";
+  const LIKE_TXT_RE = new RegExp(NUM_SRC + "\\s*(?:次赞|个赞|個讚|人說讚|說讚|次讚|likes?|me gusta|j['’]aime)", "i");
+  const CMT_TXT_RE  = new RegExp("(?:查看全部|view all|ver los|voir les)?\\s*" + NUM_SRC + "\\s*(?:条评论|條評論|則留言|則回應|回應|comments?|comentarios?|commentaires?)", "i");
+  const VIEW_TXT_RE = new RegExp(NUM_SRC + "\\s*(?:次播放|次观看|次觀看|views?|plays?)", "i");
 
   const likedLink = scope.querySelector ? scope.querySelector('a[href*="/liked_by/"] span, a[href*="/liked_by/"]') : null;
   if (!res.likes && likedLink) {
@@ -561,7 +680,7 @@ function extractInstagramMetrics(video) {
   for (const el of els) {
     if (el.children && el.children.length > 2) continue;
     const t = (el.textContent || "").trim();
-    if (!t || t.length > 60) continue;
+    if (!t || t.length > 64) continue;
     if (!res.likes) {
       const lm = t.match(LIKE_TXT_RE);
       if (lm && lm[1]) res.likes = normalizeMetricToken(lm[1]);
@@ -595,6 +714,8 @@ function extractEngagementMetrics(videoEl) {
 // ── 页面标题 ──────────────────────────────────────────────────
 function getPageTitle() {
   const sel = [
+    "ytd-watch-metadata h1 yt-formatted-string",
+    "h1.ytd-watch-metadata",
     "h1.ytd-video-primary-info-renderer",
     "yt-formatted-string.ytd-video-primary-info-renderer",
     "[data-e2e='browse-video-desc']",
@@ -610,8 +731,7 @@ function getPageTitle() {
 // ── 视频语音缓存键（区分独立视频页与信息流列表页，彻底杜绝列表页多视频缓存撞车）──
 function extractUniqueVideoIdFromUrl(url) {
   const patterns = [
-    /\/reels\/(\d+)/,
-    /\/reel\/([\w-]+)/,
+    /\/reels?\/([\w-]{5,})/,
     /\/videos\/(\d+)/,
     /\/video\/(\d+)/,
     /\/share\/[rv]\/([\w-]+)/,
@@ -621,7 +741,7 @@ function extractUniqueVideoIdFromUrl(url) {
     /\/shorts\/([\w-]+)/
   ];
   for (const p of patterns) {
-    const m = url.match(p);
+    const m = String(url || "").match(p);
     if (m && m[1]) return m[1];
   }
   return "";
@@ -714,11 +834,15 @@ function decodeHtmlEntitiesSimple(str) {
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
     .replace(/&nbsp;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      try { return Number.isFinite(cp) ? String.fromCodePoint(cp) : ""; } catch (e) { return ""; }
+    })
     .replace(/&#(\d+);/g, (_, n) => {
-      const code = parseInt(n, 10);
-      return Number.isFinite(code) ? String.fromCharCode(code) : "";
+      const cp = parseInt(n, 10);
+      try { return Number.isFinite(cp) ? String.fromCodePoint(cp) : ""; } catch (e) { return ""; }
     });
 }
 
@@ -836,13 +960,22 @@ function fetchSubtitleTextViaBg(url, requestId) {
   });
 }
 
-async function fetchWithQuickTimeout(url, options, timeoutMs) {
+async function fetchWithQuickTimeout(url, options, timeoutMs, externalSignal) {
   const ctrl = new AbortController();
-  const tid = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, timeoutMs || 4500);
+  const onExtAbort = () => { try { ctrl.abort(); } catch (e) {} };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      ctrl.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExtAbort, { once: true });
+    }
+  }
+  const tid = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, timeoutMs || 2600);
   try {
     return await fetch(url, { ...(options || {}), signal: ctrl.signal });
   } finally {
     clearTimeout(tid);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExtAbort);
   }
 }
 
@@ -851,7 +984,7 @@ function pickBestYouTubeCaptionTrack(tracks) {
   const valid = tracks.filter((t) => {
     if (!t || typeof t.baseUrl !== "string") return false;
     try {
-      const u = new URL(t.baseUrl);
+      const u = new URL(t.baseUrl, location.origin);
       return (
         u.protocol === "https:" &&
         !u.username &&
@@ -870,16 +1003,20 @@ function pickBestYouTubeCaptionTrack(tracks) {
   return pool[0];
 }
 
-async function tryInstantYouTubeSubtitles(requestId) {
+async function tryInstantYouTubeSubtitles(requestId, signal) {
   const m = location.href.match(/(?:[?&]v=|\/shorts\/)([\w-]{6,20})/);
   const videoId = m ? m[1] : "";
   if (!videoId) return null;
 
+  const ytOrigin = location.origin && matchesDomainSuffix(location.hostname, "youtube.com")
+    ? location.origin
+    : "https://www.youtube.com";
   let tracks = null;
+  let innertubeConfirmedNoCaptions = false;
 
   // 路径 1：同源 Innertube Player 接口（SPA 切视频与 Shorts 均实时精准）
   try {
-    const resp = await fetchWithQuickTimeout("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+    const resp = await fetchWithQuickTimeout(`${ytOrigin}/youtubei/v1/player?prettyPrint=false`, {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
@@ -888,25 +1025,32 @@ async function tryInstantYouTubeSubtitles(requestId) {
         context: {
           client: {
             clientName: "WEB",
-            clientVersion: "2.20250101.00.00"
+            clientVersion: "2.20261101.00.00"
           }
         }
       })
-    }, 4500);
+    }, 2600, signal);
     if (resp.ok) {
       const json = await resp.json();
       const ct = json?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-      if (Array.isArray(ct) && ct.length > 0) tracks = ct;
+      if (Array.isArray(ct) && ct.length > 0) {
+        tracks = ct;
+      } else if (json?.videoDetails?.videoId === videoId) {
+        // Innertube 已确认该视频详情存在但无任何字幕轨，跳过慢速 HTML 二次拉取
+        innertubeConfirmedNoCaptions = true;
+      }
     }
   } catch (e) {}
 
-  // 路径 2：同源页面 HTML 内嵌 captionTracks 兜底
-  if (!tracks) {
+  if (signal && signal.aborted) return null;
+
+  // 路径 2：仅当路径 1 异常未拿到有效响应时，回退同源页面 HTML 内嵌 captionTracks
+  if (!tracks && !innertubeConfirmedNoCaptions) {
     try {
       const pageUrl = location.pathname.includes("/shorts/")
-        ? ("https://www.youtube.com/shorts/" + encodeURIComponent(videoId))
-        : ("https://www.youtube.com/watch?v=" + encodeURIComponent(videoId));
-      const htmlResp = await fetchWithQuickTimeout(pageUrl, { credentials: "include" }, 4500);
+        ? (`${ytOrigin}/shorts/` + encodeURIComponent(videoId))
+        : (`${ytOrigin}/watch?v=` + encodeURIComponent(videoId));
+      const htmlResp = await fetchWithQuickTimeout(pageUrl, { credentials: "include" }, 2600, signal);
       if (htmlResp.ok) {
         const html = await htmlResp.text();
         const parsed = extractBalancedJsonArray(html, '"captionTracks":');
@@ -915,20 +1059,27 @@ async function tryInstantYouTubeSubtitles(requestId) {
     } catch (e) {}
   }
 
+  if (signal && signal.aborted) return null;
+
   const chosen = pickBestYouTubeCaptionTrack(tracks);
   if (!chosen) return null;
 
-  const baseUrl = chosen.baseUrl;
-  const json3Url = baseUrl + (baseUrl.includes("?") ? "&" : "?") + "fmt=json3";
+  const baseUrlObj = new URL(chosen.baseUrl, ytOrigin);
+  const baseUrl = baseUrlObj.href;
+  const json3Obj = new URL(baseUrl);
+  json3Obj.searchParams.set("fmt", "json3");
+  const json3Url = json3Obj.href;
   let transcript = "";
 
   try {
-    const r = await fetchWithQuickTimeout(json3Url, { credentials: "include" }, 4500);
+    const r = await fetchWithQuickTimeout(json3Url, { credentials: "include" }, 2600, signal);
     if (r.ok) {
       const raw = await r.text();
       transcript = parseYouTubeJson3(raw) || parseYouTubeTimedTextXml(raw);
     }
   } catch (e) {}
+
+  if (signal && signal.aborted) return null;
 
   if (!transcript) {
     const rawXml = await fetchSubtitleTextViaBg(baseUrl, requestId);
@@ -943,20 +1094,28 @@ async function tryInstantYouTubeSubtitles(requestId) {
   };
 }
 
-async function tryInstantTikTokSubtitles(video, requestId) {
+async function tryInstantTikTokSubtitles(video, requestId, signal) {
   const m = location.href.match(/\/video\/(\d+)/);
   const videoId = m ? m[1] : "";
   if (videoId) {
     const scriptEl = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__") || document.getElementById("SIGI_STATE");
     const rawJson = scriptEl ? (scriptEl.textContent || "") : "";
-    const idx = rawJson ? rawJson.indexOf(`"${videoId}"`) : -1;
+    let idx = rawJson ? rawJson.indexOf(`"id":"${videoId}"`) : -1;
+    if (idx === -1 && rawJson) idx = rawJson.indexOf(`"${videoId}"`);
     if (idx >= 0) {
-      const slice = rawJson.slice(idx, idx + 25000);
+      const slice = extractBalancedJsonObjectNear(rawJson, idx) || rawJson.slice(idx, idx + 25000);
       const subs = extractBalancedJsonArray(slice, '"subtitleInfos":');
       if (Array.isArray(subs) && subs.length > 0) {
         const chosen = subs.find((s) => /vtt|srt/i.test(s?.Format || "") && (s?.Url || s?.UrlList?.[0])) || subs[0];
-        const subUrl = chosen?.Url || (Array.isArray(chosen?.UrlList) ? chosen.UrlList[0] : "");
-        if (typeof subUrl === "string" && subUrl.startsWith("https://")) {
+        const candidateUrls = [];
+        if (typeof chosen?.Url === "string" && chosen.Url.startsWith("https://")) candidateUrls.push(chosen.Url);
+        if (Array.isArray(chosen?.UrlList)) {
+          chosen.UrlList.forEach((u) => {
+            if (typeof u === "string" && u.startsWith("https://") && !candidateUrls.includes(u)) candidateUrls.push(u);
+          });
+        }
+        for (const subUrl of candidateUrls) {
+          if (signal && signal.aborted) return null;
           const rawSub = await fetchSubtitleTextViaBg(subUrl, requestId);
           const parsed = parseWebVttOrSrt(rawSub);
           if (parsed && parsed.length >= 15) {
@@ -970,7 +1129,7 @@ async function tryInstantTikTokSubtitles(video, requestId) {
       }
     }
   }
-  return await tryInstantHtml5VideoSubtitles(video, requestId, "TikTok 字幕轨");
+  return await tryInstantHtml5VideoSubtitles(video, requestId, "TikTok 字幕轨", signal);
 }
 
 function unescapeJsonUrlStr(raw) {
@@ -981,33 +1140,39 @@ function unescapeJsonUrlStr(raw) {
     .replace(/\\u003d/gi, "=");
 }
 
-async function tryInstantFacebookSubtitles(video, requestId) {
-  const html5Res = await tryInstantHtml5VideoSubtitles(video, requestId, "Facebook 字幕轨");
+async function tryInstantFacebookSubtitles(video, requestId, signal) {
+  const html5Res = await tryInstantHtml5VideoSubtitles(video, requestId, "Facebook 字幕轨", signal);
   if (html5Res) return html5Res;
 
-  const m = location.href.match(/\/(?:reels?|videos)\/(\d+)/);
-  const videoId = m ? m[1] : "";
+  const videoId = extractUniqueVideoIdFromUrl(location.href);
   if (!videoId) return null;
 
-  const scripts = document.querySelectorAll('script[type="application/json"], script');
+  const scripts = document.querySelectorAll('script[type="application/json"]');
   for (const sc of scripts) {
+    if (signal && signal.aborted) return null;
     const txt = sc.textContent || "";
-    if (!txt || txt.length > 1500000) continue;
-    const idx = txt.indexOf(videoId);
-    if (idx === -1) continue;
-    const win = txt.slice(Math.max(0, idx - 3000), idx + 8000);
-    const cm = win.match(/"(?:captions_url|subtitles_uri|caption_url)"\s*:\s*"(https?:[^"]+)"/i);
-    if (cm && cm[1]) {
-      const subUrl = unescapeJsonUrlStr(cm[1]);
-      if (subUrl.startsWith("https://")) {
-        const rawSub = await fetchSubtitleTextViaBg(subUrl, requestId);
-        const parsed = parseWebVttOrSrt(rawSub);
-        if (parsed && parsed.length >= 15) {
-          return {
-            text: parsed,
-            language: "",
-            sourceLabel: "Facebook 官方字幕"
-          };
+    if (!txt || txt.length > 1800000 || !txt.includes(videoId)) continue;
+    let searchPos = 0;
+    let scanned = 0;
+    while (scanned < 6) {
+      const idx = txt.indexOf(videoId, searchPos);
+      if (idx === -1) break;
+      scanned++;
+      searchPos = idx + videoId.length;
+      const win = txt.slice(Math.max(0, idx - 3000), idx + 8000);
+      const cm = win.match(/"(?:captions_url|subtitles_uri|caption_url)"\s*:\s*"(https?:[^"]+)"/i);
+      if (cm && cm[1]) {
+        const subUrl = unescapeJsonUrlStr(cm[1]);
+        if (subUrl.startsWith("https://")) {
+          const rawSub = await fetchSubtitleTextViaBg(subUrl, requestId);
+          const parsed = parseWebVttOrSrt(rawSub);
+          if (parsed && parsed.length >= 15) {
+            return {
+              text: parsed,
+              language: "",
+              sourceLabel: "Facebook 官方字幕"
+            };
+          }
         }
       }
     }
@@ -1015,17 +1180,23 @@ async function tryInstantFacebookSubtitles(video, requestId) {
   return null;
 }
 
-async function tryInstantHtml5VideoSubtitles(video, requestId, label) {
+async function tryInstantHtml5VideoSubtitles(video, requestId, label, signal) {
   const v = video || findActiveVideo();
   if (!v) return null;
 
-  // 1. 直接读取浏览器已加载的 <video>.textTracks cues（真正 0ms 零网络请求）
+  // 1. 直接读取浏览器已加载的 <video>.textTracks cues（对 disabled 轨临时切 hidden 激活读取）
   try {
     const tTracks = v.textTracks;
     if (tTracks && tTracks.length > 0) {
       for (let i = 0; i < tTracks.length; i++) {
+        if (signal && signal.aborted) return null;
         const tr = tTracks[i];
         if (!tr || (tr.kind !== "subtitles" && tr.kind !== "captions")) continue;
+        const origMode = tr.mode;
+        if (origMode === "disabled") {
+          try { tr.mode = "hidden"; } catch (e) {}
+          await new Promise((r) => setTimeout(r, 120));
+        }
         const cues = tr.cues;
         if (cues && cues.length >= 2) {
           const texts = [];
@@ -1042,6 +1213,9 @@ async function tryInstantHtml5VideoSubtitles(video, requestId, label) {
             }
           }
           const joined = texts.join(" ").trim();
+          if (origMode === "disabled") {
+            try { tr.mode = "disabled"; } catch (e) {}
+          }
           if (joined.length >= 15) {
             return {
               text: joined,
@@ -1049,20 +1223,31 @@ async function tryInstantHtml5VideoSubtitles(video, requestId, label) {
               sourceLabel: label || "网页官方字幕轨"
             };
           }
+        } else if (origMode === "disabled") {
+          try { tr.mode = "disabled"; } catch (e) {}
         }
       }
     }
   } catch (e) {}
 
-  // 2. 读取 <video> 内的 <track kind="captions|subtitles" src="https://...">
+  // 2. 读取 <video> 内的 <track kind="captions|subtitles" src="https://... 或同源 blob:">
   try {
     const trackEls = v.querySelectorAll ? v.querySelectorAll('track[src]') : [];
     for (const el of trackEls) {
+      if (signal && signal.aborted) return null;
       const kind = (el.getAttribute("kind") || "subtitles").toLowerCase();
       if (kind !== "subtitles" && kind !== "captions") continue;
       const src = el.src || el.getAttribute("src") || "";
-      if (!src || !src.startsWith("https://")) continue;
-      const rawSub = await fetchSubtitleTextViaBg(src, requestId);
+      if (!src) continue;
+      let rawSub = "";
+      if (src.startsWith("https://")) {
+        rawSub = await fetchSubtitleTextViaBg(src, requestId);
+      } else if (src.startsWith("blob:" + location.origin + "/")) {
+        try {
+          const r = await fetchWithQuickTimeout(src, {}, 2000, signal);
+          if (r.ok) rawSub = await r.text();
+        } catch (e) {}
+      }
       const parsed = parseWebVttOrSrt(rawSub);
       if (parsed && parsed.length >= 15) {
         return {
@@ -1077,22 +1262,22 @@ async function tryInstantHtml5VideoSubtitles(video, requestId, label) {
   return null;
 }
 
-async function tryInstantExtractSubtitles(video, requestId) {
+async function tryInstantExtractSubtitles(video, requestId, signal) {
   const h = (location.hostname || "").toLowerCase();
   try {
     if (matchesDomainSuffix(h, "youtube.com")) {
-      return (await tryInstantYouTubeSubtitles(requestId)) || (await tryInstantHtml5VideoSubtitles(video, requestId, "YouTube 字幕轨"));
+      return (await tryInstantYouTubeSubtitles(requestId, signal)) || (await tryInstantHtml5VideoSubtitles(video, requestId, "YouTube 字幕轨", signal));
     }
     if (matchesDomainSuffix(h, "tiktok.com")) {
-      return await tryInstantTikTokSubtitles(video, requestId);
+      return await tryInstantTikTokSubtitles(video, requestId, signal);
     }
     if (matchesDomainSuffix(h, "facebook.com")) {
-      return await tryInstantFacebookSubtitles(video, requestId);
+      return await tryInstantFacebookSubtitles(video, requestId, signal);
     }
     if (matchesDomainSuffix(h, "instagram.com")) {
-      return await tryInstantHtml5VideoSubtitles(video, requestId, "Instagram 字幕轨");
+      return await tryInstantHtml5VideoSubtitles(video, requestId, "Instagram 字幕轨", signal);
     }
-    return await tryInstantHtml5VideoSubtitles(video, requestId, "网页字幕轨");
+    return await tryInstantHtml5VideoSubtitles(video, requestId, "网页字幕轨", signal);
   } catch (e) {
     return null;
   }
@@ -1154,12 +1339,12 @@ function runAiTaskViaPort(message, onProgress) {
 
 function repairPollutedSpeechData(item) {
   if (!item || typeof item !== "object" || typeof item.text !== "string") return item;
-  const raw = item.text.trim();
+  const raw = item.text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
   if (!((raw.startsWith("[") || raw.startsWith("{")) && /"transcript"\s*:|"zh_translation"\s*:|"has_speech"\s*:/.test(raw))) {
     return item;
   }
   try {
-    let parsed = JSON.parse(raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim());
+    let parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       const objs = parsed.filter((x) => x && typeof x === "object" && !Array.isArray(x));
       if (objs.length === 1) {
@@ -1184,12 +1369,12 @@ function repairPollutedSpeechData(item) {
   return null;
 }
 
-// ── 统一获取或提取视频台词（单实例锁 + 复用进行中任务 + 分段转写防漏 + 静音拦截）──
+// ── 统一获取或提取视频台词（同步单实例锁 + 独立子请求 ID 防断连误杀 + 必释放清理）──
 function getOrExtractSpeech(callback, forceRefresh) {
   const activeVideo = findActiveVideo();
   const cacheKey = getVideoSpeechKey(activeVideo);
 
-  // 若同一视频正在提取中且非强制刷新：直接挂接回调，严禁重复录音或重复请求 Groq
+  // 若同一视频正在提取中且非强制刷新：直接挂接回调，严禁重复录音或重复请求 AI
   if (!forceRefresh && fbsState.speechTask.active && cacheKey && fbsState.speechTask.cacheKey === cacheKey) {
     fbsState.speechTask.listeners.push(callback);
     showToast("⏳ 当前视频台词正在提取中，完成后将自动填入...", "#1877f2");
@@ -1203,17 +1388,26 @@ function getOrExtractSpeech(callback, forceRefresh) {
     return;
   }
 
+  // 同步加锁，彻底杜绝双击在 storage.get 异步间隙并发重入
+  const taskToken = ++fbsState.speechTask.token;
+  fbsState.speechTask.active = true;
+  fbsState.speechTask.cacheKey = cacheKey;
+  fbsState.speechTask.listeners = [callback];
+
   const storageKeys = ["speechDuration", "speechSpeed", "optInstantSubtitles"];
   if (cacheKey) storageKeys.unshift(cacheKey);
 
   chrome.storage.local.get(storageKeys, async (d) => {
-    // 1. 已有未过期台词缓存直接复用（并对旧版 JSON 数组污染缓存自动修复自愈）
+    if (fbsState.speechTask.token !== taskToken) return;
+    d = d || {};
+
+    // 1. 已有未过期台词缓存直接复用（并对旧版 JSON 污染缓存自动修复自愈）
     if (!forceRefresh && cacheKey && d[cacheKey]) {
       if (isSpeechCacheValid(d[cacheKey])) {
         const cleaned = repairPollutedSpeechData(d[cacheKey]);
         if (cleaned) {
           if (cleaned !== d[cacheKey]) saveSpeechCacheBounded(cacheKey, cleaned);
-          callback(cleaned, true);
+          finishSpeechListeners(cleaned, true);
           return;
         }
       }
@@ -1221,13 +1415,9 @@ function getOrExtractSpeech(callback, forceRefresh) {
     }
 
     const useInstantSubtitles = !forceRefresh && (d.optInstantSubtitles !== false);
-    const initialVideo = findActiveVideo();
-    const resolvedCacheKey = getVideoSpeechKey(initialVideo);
-
-    // 标记全局任务运行中
-    fbsState.speechTask.active = true;
+    const initialVideo = findActiveVideo() || activeVideo;
+    const resolvedCacheKey = getVideoSpeechKey(initialVideo) || cacheKey;
     fbsState.speechTask.cacheKey = resolvedCacheKey;
-    fbsState.speechTask.listeners = [callback];
 
     // 录音 / 0 秒抓字幕共用悬浮控制条（全部用 DOM 创建，避免 innerHTML）
     let recordBar = document.getElementById("fbs-record-bar");
@@ -1265,15 +1455,37 @@ function getOrExtractSpeech(callback, forceRefresh) {
     document.body.appendChild(recordBar);
 
     let isCancelled = false;
+    let settledTask = false;
     let controls = { stop: null, restart: null };
-    const speechReqId = makeRequestId("stt");
+    const subtitleAbortCtrl = new AbortController();
+    const activeSubReqIds = new Set();
+
+    const finishTask = (result, fromCache) => {
+      if (settledTask) return;
+      settledTask = true;
+      if (recordBar.parentNode) recordBar.remove();
+      finishSpeechListeners(result, fromCache);
+    };
+
+    const runTrackedPortTask = async (msgObj, onProgress) => {
+      const subId = makeRequestId("stt_sub");
+      activeSubReqIds.add(subId);
+      try {
+        return await runAiTaskViaPort({ ...msgObj, requestId: subId }, onProgress);
+      } finally {
+        activeSubReqIds.delete(subId);
+      }
+    };
 
     cancelBtn.onclick = () => {
       isCancelled = true;
-      chrome.runtime.sendMessage({ action: "cancelRequest", requestId: speechReqId });
+      try { subtitleAbortCtrl.abort(); } catch (e) {}
+      activeSubReqIds.forEach((id) => {
+        try { chrome.runtime.sendMessage({ action: "cancelRequest", requestId: id }); } catch (e) {}
+      });
+      activeSubReqIds.clear();
       if (controls.stop) controls.stop(true);
-      recordBar.remove();
-      finishSpeechListeners(null, false);
+      finishTask(null, false);
     };
 
     stopBtn.onclick = () => {
@@ -1287,108 +1499,118 @@ function getOrExtractSpeech(callback, forceRefresh) {
       }
     };
 
-    // 2. 优先 0 秒直抓官方字幕（YouTube / TikTok / Facebook / Instagram / HTML5 Track），无需等视频播完！
-    if (useInstantSubtitles) {
-      try {
-        const instant = await tryInstantExtractSubtitles(initialVideo, speechReqId);
-        if (isCancelled) return;
-        if (instant && instant.text) {
-          let zh = "";
-          let trRouteUsed = "";
-          const alreadyZh = isChineseLangCode(instant.language) && /[\u4e00-\u9fff]{6,}/.test(instant.text);
-          if (alreadyZh) {
-            zh = instant.text;
-          } else {
-            const trStart = Date.now();
-            statusText.textContent = `⚡ 已 0 秒抓到 ${instant.sourceLabel}（${instant.text.length} 字），正在极速翻译...`;
-            const trTimer = setInterval(() => {
-              if (!isCancelled) {
-                const s = Math.floor((Date.now() - trStart) / 1000);
-                statusText.textContent = `⚡ 已抓到 ${instant.sourceLabel}，正在翻译... (${s}s)`;
-              }
-            }, 1000);
-            try {
-              const trRes = await runAiTaskViaPort({
-                action: "translateText",
-                text: instant.text,
-                preserveParagraphs: true,
-                requestId: speechReqId
-              });
-              if (isCancelled || (trRes && trRes.cancelled)) return;
-              zh = (trRes && trRes.success && trRes.zh) ? trRes.zh : "";
-              trRouteUsed = (trRes && trRes.routeUsed) ? trRes.routeUsed : "";
-            } finally {
-              clearInterval(trTimer);
-            }
-          }
-
-          recordBar.remove();
-          const vDur = (initialVideo && Number.isFinite(initialVideo.duration) && initialVideo.duration > 0)
-            ? Math.round(initialVideo.duration)
-            : 0;
-          const resultData = {
-            text: instant.text,
-            zh,
-            language: instant.language || "",
-            coveredSec: vDur,
-            videoDuration: vDur,
-            segmentsCount: 1,
-            fromInstantSubtitle: true,
-            modelUsed: "⚡ 0秒字幕直抓",
-            routeUsed: trRouteUsed ? `${instant.sourceLabel} + ${trRouteUsed}` : instant.sourceLabel,
-            cacheKey: resolvedCacheKey,
-            url: sanitizeUrlForCache(window.location.href),
-            time: Date.now()
-          };
-          if (resolvedCacheKey) {
-            saveSpeechCacheBounded(resolvedCacheKey, resultData);
-          }
-          finishSpeechListeners(resultData, false);
-          return;
-        }
-      } catch (e) {}
-    }
-
-    if (isCancelled) return;
-
-    // 3. 未检测到公开字幕轨（或用户点「重新提取」强制录音）：校验语音 AI Key 并无缝回退音频录制
-    const cfgStatus = await requestConfigStatus();
-    if (!cfgStatus || !cfgStatus.hasSpeechKey) {
-      recordBar.remove();
-      showToast("⚠️ 该视频无公开字幕，请先在插件「🔍 OCR/AI」Key 池丢入 Google Gemini Key（推荐）或 Groq Key 后录音识别", "#d93025");
-      finishSpeechListeners(null, false);
-      return;
-    }
-
-    const video = initialVideo || findActiveVideo();
-    if (!video) {
-      recordBar.remove();
-      showToast("⚠️ 未找到屏幕中正在播放的视频，请确保视频在画面中央并播放后重试", "#d93025");
-      finishSpeechListeners(null, false);
-      return;
-    }
-
-    // speechDuration === 0 或未设置 → 完整视频模式（上限 30 分钟防直播无限录）
-    const rawDuration = d.speechDuration !== undefined ? parseInt(d.speechDuration, 10) : 0;
-    const isFullVideoMode = (isNaN(rawDuration) || rawDuration <= 0);
-    const maxSeconds = isFullVideoMode ? 1800 : rawDuration;
-
-    const rawSpeed = parseFloat(d.speechSpeed);
-    const preferredSpeed = [1, 1.5, 2, 3].includes(rawSpeed) ? rawSpeed : 2;
-
-    // 短视频（≤ 2 分钟）且当前已播过开头时，自动从 00:00 开始完整录一圈，避免漏开头或循环错位
-    if (Number.isFinite(video.duration) && video.duration > 2 && video.duration <= 120 && video.currentTime > 2) {
-      try {
-        video.currentTime = 0;
-        showToast("⏮️ 短视频已自动从 00:00 完整提取台词", "#1877f2");
-      } catch (e) {}
-    }
-
-    stopBtn.style.display = "";
-    restartBtn.style.display = "";
-    statusText.textContent = "🎙️ 正在准备提取视频语音...";
-
     try {
+      // 2. 优先 0 秒直抓官方字幕（YouTube / TikTok / Facebook / Instagram / HTML5 Track），无需等视频播完！
+      if (useInstantSubtitles) {
+        try {
+          const subFetchId = makeRequestId("sub");
+          activeSubReqIds.add(subFetchId);
+          let instant = null;
+          try {
+            instant = await tryInstantExtractSubtitles(initialVideo, subFetchId, subtitleAbortCtrl.signal);
+          } finally {
+            activeSubReqIds.delete(subFetchId);
+          }
+          if (isCancelled) return;
+          if (instant && instant.text) {
+            let zh = "";
+            let trRouteUsed = "";
+            const alreadyZh = isChineseLangCode(instant.language) && /[\u4e00-\u9fff]{6,}/.test(instant.text);
+            if (alreadyZh) {
+              zh = instant.text;
+            } else {
+              const trStart = Date.now();
+              let trStageMsg = `⚡ 已 0 秒抓到 ${instant.sourceLabel}（${instant.text.length} 字），正在极速翻译...`;
+              statusText.textContent = trStageMsg;
+              const trTimer = setInterval(() => {
+                if (!isCancelled) {
+                  const s = Math.floor((Date.now() - trStart) / 1000);
+                  statusText.textContent = `${trStageMsg} (${s}s)`;
+                }
+              }, 1000);
+              try {
+                const trRes = await runTrackedPortTask({
+                  action: "translateText",
+                  text: instant.text,
+                  preserveParagraphs: true
+                }, (msg) => {
+                  if (!isCancelled && msg) {
+                    trStageMsg = `⚡ ${msg}`;
+                    statusText.textContent = trStageMsg;
+                  }
+                });
+                if (isCancelled || (trRes && trRes.cancelled)) return;
+                zh = (trRes && trRes.success && trRes.zh) ? trRes.zh : "";
+                trRouteUsed = (trRes && trRes.routeUsed) ? trRes.routeUsed : "";
+              } finally {
+                clearInterval(trTimer);
+              }
+            }
+
+            const vDur = (initialVideo && Number.isFinite(initialVideo.duration) && initialVideo.duration > 0)
+              ? Math.round(initialVideo.duration)
+              : 0;
+            const resultData = {
+              text: instant.text,
+              zh,
+              language: instant.language || "",
+              coveredSec: vDur,
+              videoDuration: vDur,
+              segmentsCount: 1,
+              fromInstantSubtitle: true,
+              modelUsed: "⚡ 0秒字幕直抓",
+              routeUsed: trRouteUsed ? `${instant.sourceLabel} + ${trRouteUsed}` : instant.sourceLabel,
+              cacheKey: resolvedCacheKey,
+              url: sanitizeUrlForCache(window.location.href),
+              time: Date.now()
+            };
+            if (resolvedCacheKey) {
+              saveSpeechCacheBounded(resolvedCacheKey, resultData);
+            }
+            finishTask(resultData, false);
+            return;
+          }
+        } catch (e) {}
+      }
+
+      if (isCancelled) return;
+
+      // 3. 未检测到公开字幕轨（或用户点「重新提取」强制录音）：校验语音 AI Key 并无缝回退音频录制
+      const cfgStatus = await requestConfigStatus();
+      if (isCancelled) return;
+      if (!cfgStatus || !cfgStatus.hasSpeechKey) {
+        showToast("⚠️ 该视频无公开字幕，请先在插件「🔍 OCR/AI」Key 池丢入 Google Gemini / Vertex Key（推荐）或 Groq Key 后录音识别", "#d93025");
+        finishTask(null, false);
+        return;
+      }
+
+      const video = initialVideo || findActiveVideo();
+      if (!video) {
+        showToast("⚠️ 未找到屏幕中正在播放的视频，请确保视频在画面中央并播放后重试", "#d93025");
+        finishTask(null, false);
+        return;
+      }
+
+      // speechDuration === 0 或未设置 → 完整视频模式（上限 30 分钟防直播无限录）
+      const rawDuration = d.speechDuration !== undefined ? parseInt(d.speechDuration, 10) : 0;
+      const isFullVideoMode = (isNaN(rawDuration) || rawDuration <= 0);
+      const maxSeconds = isFullVideoMode ? 1800 : rawDuration;
+
+      const rawSpeed = parseFloat(d.speechSpeed);
+      const preferredSpeed = [1, 1.5, 2, 3].includes(rawSpeed) ? rawSpeed : 2;
+
+      // 短视频（≤ 2 分钟）且当前已播过开头时，自动从 00:00 开始完整录一圈，避免漏开头或循环错位
+      if (Number.isFinite(video.duration) && video.duration > 2 && video.duration <= 120 && video.currentTime > 2) {
+        try {
+          video.currentTime = 0;
+          showToast("⏮️ 短视频已自动从 00:00 完整提取台词", "#1877f2");
+        } catch (e) {}
+      }
+
+      stopBtn.style.display = "";
+      restartBtn.style.display = "";
+      statusText.textContent = "🎙️ 正在准备提取视频语音...";
+
       const recResult = await recordVideoAudioSegments(
         video,
         { maxSeconds, isFullVideoMode, preferredSpeed },
@@ -1415,17 +1637,15 @@ function getOrExtractSpeech(callback, forceRefresh) {
 
       if (isCancelled) return;
       if (!recResult || !recResult.blobs || recResult.blobs.length === 0) {
-        recordBar.remove();
         showToast("❌ 未录制到有效音频数据", "#d93025");
-        finishSpeechListeners(null, false);
+        finishTask(null, false);
         return;
       }
 
-      // 静音门禁：若整段录音峰值电平接近 0（完全静音），直接拦截不送 Whisper，杜绝静音幻觉胡编乱造！
+      // 静音门禁：若整段录音峰值电平接近 0（完全静音），直接拦截不送 AI，杜绝静音幻觉胡编乱造！
       if (recResult.isSilent) {
-        recordBar.remove();
         showToast("⚠️ 录到的音频为静音（无声音），已取消识别以防胡编台词！请先点击视频上的 🔊 取消静音后重试", "#d93025");
-        finishSpeechListeners(null, false);
+        finishTask(null, false);
         return;
       }
 
@@ -1439,6 +1659,7 @@ function getOrExtractSpeech(callback, forceRefresh) {
       let detectedLang = "";
       let routeUsed = "";
       let modelUsed = "";
+      let lastSilenceErr = "";
       const totalSegs = recResult.blobs.length;
 
       let stageStartMs = Date.now();
@@ -1462,11 +1683,10 @@ function getOrExtractSpeech(callback, forceRefresh) {
           const audioBase64 = await blobToDataUrl(recResult.blobs[i]);
           if (isCancelled) return;
 
-          const sttRes = await runAiTaskViaPort({
+          const sttRes = await runTrackedPortTask({
             action: "transcribeAudio",
             audioBase64,
-            mimeType: recResult.blobs[i].type || "audio/webm",
-            requestId: speechReqId
+            mimeType: recResult.blobs[i].type || "audio/webm"
           }, (progressMsg) => {
             if (!isCancelled && progressMsg) {
               stageLabel = segPrefix + progressMsg;
@@ -1476,9 +1696,12 @@ function getOrExtractSpeech(callback, forceRefresh) {
 
           if (isCancelled || (sttRes && sttRes.cancelled)) return;
           if (!sttRes || !sttRes.success) {
-            recordBar.remove();
+            if (sttRes && sttRes.isSilence && totalSegs > 1) {
+              lastSilenceErr = sttRes.error || "";
+              continue; // 长视频单段为过场音乐时跳过该段，保留其余段落
+            }
             showToast("❌ " + (sttRes?.error || "语音识别失败"), "#d93025");
-            finishSpeechListeners(null, false);
+            finishTask(null, false);
             return;
           }
           if (sttRes.text) textParts.push(sttRes.text.trim());
@@ -1494,9 +1717,8 @@ function getOrExtractSpeech(callback, forceRefresh) {
 
         const combinedText = textParts.join("\n").trim();
         if (!combinedText) {
-          recordBar.remove();
-          showToast("⚠️ 视频中未识别到清晰人声台词（可能是纯音乐或背景噪音）", "#d93025");
-          finishSpeechListeners(null, false);
+          showToast("⚠️ " + (lastSilenceErr || "视频中未识别到清晰人声台词（可能是纯音乐或背景噪音）"), "#d93025");
+          finishTask(null, false);
           return;
         }
 
@@ -1505,20 +1727,22 @@ function getOrExtractSpeech(callback, forceRefresh) {
         let trRouteUsed = "";
         if (allSegmentsHaveZh && zhParts.length > 0) {
           zh = zhParts.join("\n").trim();
-          recordBar.remove();
         } else {
           stageStartMs = Date.now();
           stageLabel = "正在完整翻译为中文（长文本自动分块防截断）...";
           renderStageText();
-          const trRes = await runAiTaskViaPort({
+          const trRes = await runTrackedPortTask({
             action: "translateText",
             text: combinedText,
-            preserveParagraphs: true,
-            requestId: speechReqId
+            preserveParagraphs: true
+          }, (progressMsg) => {
+            if (!isCancelled && progressMsg) {
+              stageLabel = progressMsg;
+              renderStageText();
+            }
           });
 
           if (isCancelled || (trRes && trRes.cancelled)) return;
-          recordBar.remove();
           zh = (trRes && trRes.success && trRes.zh) ? trRes.zh : "";
           trRouteUsed = (trRes && trRes.routeUsed) ? trRes.routeUsed : "";
         }
@@ -1530,7 +1754,7 @@ function getOrExtractSpeech(callback, forceRefresh) {
           coveredSec: Math.round(recResult.coveredSec || 0),
           videoDuration: Math.round(recResult.videoDuration || 0),
           segmentsCount: totalSegs,
-          routeUsed: routeUsed || trRouteUsed || "",
+          routeUsed: routeUsed && trRouteUsed && routeUsed !== trRouteUsed ? `${routeUsed} + ${trRouteUsed}` : (routeUsed || trRouteUsed || ""),
           modelUsed,
           cacheKey: resolvedCacheKey,
           url: sanitizeUrlForCache(window.location.href),
@@ -1541,16 +1765,18 @@ function getOrExtractSpeech(callback, forceRefresh) {
         if (resolvedCacheKey && !recResult.switchedVideo) {
           saveSpeechCacheBounded(resolvedCacheKey, resultData);
         }
-        finishSpeechListeners(resultData, false);
+        finishTask(resultData, false);
       } finally {
         clearInterval(stageTimer);
       }
     } catch (err) {
-      recordBar.remove();
       if (!isCancelled) {
         showToast("❌ 提取音频失败：" + (err && err.message ? err.message : String(err)), "#d93025");
       }
-      finishSpeechListeners(null, false);
+      finishTask(null, false);
+    } finally {
+      // 终极兜底：任何分支提前 return 或异常退出，绝不残留悬浮条或锁死全局状态
+      finishTask(null, false);
     }
   });
 }
@@ -1564,12 +1790,14 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
   const origPlaybackRate = video.playbackRate;
   const origVolume       = video.volume;
 
-  // 【关键修复】在 Chrome 中，对 <video> 设 muted=true 或 volume=0 会直接把 captureStream 音轨归零成纯静音！
-  // 因此录制前必须确保视频未静音且有正常音量，绝不再强行 mute 毁掉音轨。
+  // 【关键修复】录制前先取消静音并确保视频处于播放状态，再调用 captureStream()，防止暂停态拿到空音轨
   try {
     video.muted = false;
     if (!Number.isFinite(video.volume) || video.volume < 0.2) {
       video.volume = 1;
+    }
+    if (video.paused) {
+      await video.play().catch(() => {});
     }
   } catch (e) {}
 
@@ -1588,7 +1816,10 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
   let tabAudioCtx  = null;
   if (!audioStream) {
     try {
-      const resp = await new Promise((r) => chrome.runtime.sendMessage({ action: "getTabStreamId" }, r));
+      const resp = await new Promise((r) => chrome.runtime.sendMessage({ action: "getTabStreamId" }, (res) => {
+        void chrome.runtime.lastError;
+        r(res);
+      }));
       if (resp && resp.success && resp.streamId) {
         const tabStream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -1602,13 +1833,13 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
         if (tabStream && tabStream.getAudioTracks().length > 0) {
           audioStream = tabStream;
           isTabCapture = true;
-          // tabCapture 捕获期间不接回 destination 即天然本地静音，同时录下完整真实音频
         }
       }
     } catch (e) {}
   }
 
   if (!audioStream) {
+    try { if (stream) stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
     try {
       video.muted        = origMuted;
       video.playbackRate = origPlaybackRate;
@@ -1620,14 +1851,13 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
   const effectiveSpeed = isTabCapture ? 1 : preferredSpeed;
   if (!isTabCapture) {
     try {
-      // 保持人声原音调（Chrome 支持 ≤ 4x 保调不静音，确保 2x/3x 高速录制人声依然清晰可识别）
       if ("preservesPitch" in video) video.preservesPitch = true;
       if ("webkitPreservesPitch" in video) video.webkitPreservesPitch = true;
       video.playbackRate = effectiveSpeed;
     } catch (e) {}
   }
 
-  // 建立实时音频电平监测器（AnalyserNode），用于在录制期间检测“假静音”并在结束时拦截全静音录音
+  // 建立实时音频电平监测器（接零增益节点到 destination 保证 Chrome 音频图持续拉流，避免误判静音）
   let meterCtx = null;
   let analyser = null;
   let meterBuf = null;
@@ -1638,7 +1868,11 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
       const meterSrc = meterCtx.createMediaStreamSource(audioStream);
       analyser = meterCtx.createAnalyser();
       analyser.fftSize = 512;
+      const zeroGain = meterCtx.createGain();
+      zeroGain.gain.value = 0;
       meterSrc.connect(analyser);
+      analyser.connect(zeroGain);
+      zeroGain.connect(meterCtx.destination);
       meterBuf = new Float32Array(analyser.fftSize);
       if (meterCtx.state === "suspended") {
         meterCtx.resume().catch(() => {});
@@ -1649,7 +1883,7 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
   }
 
   function sampleAudioRms() {
-    if (!analyser || !meterBuf) return -1;
+    if (!analyser || !meterBuf || !meterCtx || meterCtx.state !== "running") return -1;
     try {
       analyser.getFloatTimeDomainData(meterBuf);
       let sumSq = 0;
@@ -1706,9 +1940,15 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
     let restarting = false;
     let switchedVideo = false;
     let timer = null;
+    let stopFallbackTimer = null;
+    let ignoreLoopUntil = Date.now() + 1500;
 
-    // 锁定当前视频身份，防止自动连播下一条视频或用户滑走导致串台
-    const initialHref = window.location.href;
+    // 锁定当前视频规范身份（比对 videoId 或 origin+pathname，避免 ?t=12 / #hash 变化误判串台）
+    const getCanonicalPageKey = () => {
+      const uid = extractUniqueVideoIdFromUrl(window.location.href);
+      return uid ? ("vid:" + uid) : (location.origin + location.pathname);
+    };
+    const initialPageKey = getCanonicalPageKey();
     let initialSrc = video.currentSrc || video.src || "";
 
     // 实时音量统计
@@ -1743,6 +1983,7 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
         }
         if (restarting) {
           restarting = false;
+          rotating = false;
           currentChunks = [];
           completedBlobs.length = 0;
           coveredSec = 0;
@@ -1750,6 +1991,7 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
           maxRms = 0;
           meterSamples = 0;
           consecutiveSilentTicks = 0;
+          ignoreLoopUntil = Date.now() + 1500;
           initialSrc = video.currentSrc || video.src || initialSrc;
           try {
             createAndStartRecorder();
@@ -1786,7 +2028,9 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
     function cleanupTracks() {
       video.removeEventListener("ended", onVideoEnded);
       if (timer) { clearInterval(timer); timer = null; }
+      if (stopFallbackTimer) { clearTimeout(stopFallbackTimer); stopFallbackTimer = null; }
       try { audioStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      try { if (stream) stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
       restoreVideo();
     }
 
@@ -1803,12 +2047,17 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
       cancelMode = Boolean(isCancel);
       video.removeEventListener("ended", onVideoEnded);
       if (timer) { clearInterval(timer); timer = null; }
-      restoreVideo();
       if (recorder && recorder.state !== "inactive") {
+        // 延迟至 onstop 刷完尾帧后再恢复原静音/倍速，附 1.5s 兜底超时防死等
+        stopFallbackTimer = setTimeout(() => {
+          cleanupTracks();
+          const isSilent = (meterSamples >= 6 && maxRms < 0.0015);
+          resolve({ blobs: cancelMode ? [] : completedBlobs, coveredSec, videoDuration: getVideoDuration(), isSilent, switchedVideo });
+        }, 1500);
         try { recorder.stop(); } catch (e) {
           cleanupTracks();
           const isSilent = (meterSamples >= 6 && maxRms < 0.0015);
-          resolve({ blobs: completedBlobs, coveredSec, videoDuration: getVideoDuration(), isSilent, switchedVideo });
+          resolve({ blobs: cancelMode ? [] : completedBlobs, coveredSec, videoDuration: getVideoDuration(), isSilent, switchedVideo });
         }
       } else {
         cleanupTracks();
@@ -1820,6 +2069,8 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
     const restart = () => {
       if (stopped) return;
       restarting = true;
+      rotating = false;
+      ignoreLoopUntil = Date.now() + 1500;
       try {
         video.currentTime = 0;
         video.muted = false;
@@ -1861,11 +2112,11 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
     timer = setInterval(() => {
       if (stopped || restarting || rotating) return;
 
-      // 1. 严防串台：检测 URL 跳转、视频元素移出 DOM 或视频源切换（自动连播下条视频）
+      // 1. 严防串台：检测视频身份变更、视频元素移出 DOM 或视频源切换（自动连播下条视频）
       const nowSrc = video.currentSrc || video.src || "";
       if (
         !document.contains(video) ||
-        window.location.href !== initialHref ||
+        getCanonicalPageKey() !== initialPageKey ||
         (initialSrc && nowSrc && nowSrc !== initialSrc)
       ) {
         switchedVideo = true;
@@ -1876,10 +2127,10 @@ async function recordVideoAudioSegments(video, opts, onProgress, registerControl
 
       const dur = getVideoDuration();
       const curTime = Number.isFinite(video.currentTime) ? video.currentTime : lastMediaTime;
-      const isPlaying = !video.paused && !video.ended && video.readyState >= 3;
+      const isPlaying = !video.paused && !video.ended && video.readyState >= 2;
 
-      // 2. 检测循环短视频单圈结束（Reels / TikTok / Shorts loop=true 不会触发 ended）
-      if (dur > 2 && lastMediaTime > 2 && curTime < lastMediaTime - 1.5 && curTime < 2.0) {
+      // 2. 检测循环短视频单圈结束（排除刚重头播放/拖动进度条 seeking）
+      if (Date.now() >= ignoreLoopUntil && !video.seeking && dur > 2 && lastMediaTime > 2 && curTime < lastMediaTime - 1.5 && curTime < 2.0) {
         stop(false);
         return;
       }
@@ -1979,29 +2230,66 @@ function showSpeechModal(data, fromCache) {
   modal.id = "fbs-speech-modal";
 
   const LANG_MAP = {
-    english: "🇺🇸 英语", spanish: "🇪🇸 西班牙语", french: "🇫🇷 法语", german: "🇩🇪 德语",
-    italian: "🇮🇹 意大利语", portuguese: "🇧🇷 葡萄牙语", russian: "🇷🇺 俄语",
-    japanese: "🇯🇵 日语", korean: "🇰🇷 韩语", chinese: "🇨🇳 中文",
-    arabic: "🇸🇦 阿拉伯语", hindi: "🇮🇳 印地语", dutch: "🇳🇱 荷兰语",
-    polish: "🇵🇱 波兰语", turkish: "🇹🇷 土耳其语", vietnamese: "🇻🇳 越南语",
-    thai: "🇹🇭 泰语", indonesian: "🇮🇩 印度尼西亚语", malay: "🇲🇾 马来语",
-    ukrainian: "🇺🇦 乌克兰语", swedish: "🇸🇪 瑞典语", danish: "🇩🇰 丹麦语",
-    finnish: "🇫🇮 芬兰语", norwegian: "🇳🇴 挪威语", czech: "🇨🇿 捷克语",
-    slovak: "🇸🇰 斯洛伐克语", romanian: "🇷🇴 罗马尼亚语", hungarian: "🇭🇺 匈牙利语",
-    greek: "🇬🇷 希腊语", hebrew: "🇮🇱 希伯来语", persian: "🇮🇷 波斯语",
-    urdu: "🇵🇰 乌尔都语", bengali: "🇧🇩 孟加拉语", tamil: "🇮🇳 泰米尔语",
-    swahili: "🌍 斯瓦希里语", malagasy: "🇲🇬 马达加斯加语", amharic: "🇪🇹 阿姆哈拉语",
-    somali: "🇸🇴 索马里语", hausa: "🇳🇬 豪萨语", yoruba: "🇳🇬 约鲁巴语",
-    khmer: "🇰🇭 高棉语", lao: "🇱🇦 老挝语", myanmar: "🇲🇲 缅甸语", nepali: "🇳🇵 尼泊尔语",
-    tagalog: "🇵🇭 菲律宾语", catalan: "🇪🇸 加泰罗尼亚语",
-    croatian: "🇭🇷 克罗地亚语", serbian: "🇷🇸 塞尔维亚语", bulgarian: "🇧🇬 保加利亚语",
-    lithuanian: "🇱🇹 立陶宛语", latvian: "🇱🇻 拉脱维亚语", estonian: "🇪🇪 爱沙尼亚语",
-    slovenian: "🇸🇮 斯洛文尼亚语", afrikaans: "🇿🇦 南非荷兰语"
+    english: "🇺🇸 英语", en: "🇺🇸 英语",
+    spanish: "🇪🇸 西班牙语", es: "🇪🇸 西班牙语",
+    french: "🇫🇷 法语", fr: "🇫🇷 法语",
+    german: "🇩🇪 德语", de: "🇩🇪 德语",
+    italian: "🇮🇹 意大利语", it: "🇮🇹 意大利语",
+    portuguese: "🇧🇷 葡萄牙语", pt: "🇧🇷 葡萄牙语",
+    russian: "🇷🇺 俄语", ru: "🇷🇺 俄语",
+    japanese: "🇯🇵 日语", ja: "🇯🇵 日语",
+    korean: "🇰🇷 韩语", ko: "🇰🇷 韩语",
+    chinese: "🇨🇳 中文", zh: "🇨🇳 中文", cmn: "🇨🇳 中文", yue: "🇨🇳 粤语",
+    arabic: "🇸🇦 阿拉伯语", ar: "🇸🇦 阿拉伯语",
+    hindi: "🇮🇳 印地语", hi: "🇮🇳 印地语",
+    dutch: "🇳🇱 荷兰语", nl: "🇳🇱 荷兰语",
+    polish: "🇵🇱 波兰语", pl: "🇵🇱 波兰语",
+    turkish: "🇹🇷 土耳其语", tr: "🇹🇷 土耳其语",
+    vietnamese: "🇻🇳 越南语", vi: "🇻🇳 越南语",
+    thai: "🇹🇭 泰语", th: "🇹🇭 泰语",
+    indonesian: "🇮🇩 印度尼西亚语", id: "🇮🇩 印度尼西亚语",
+    malay: "🇲🇾 马来语", ms: "🇲🇾 马来语",
+    ukrainian: "🇺🇦 乌克兰语", uk: "🇺🇦 乌克兰语",
+    swedish: "🇸🇪 瑞典语", sv: "🇸🇪 瑞典语",
+    danish: "🇩🇰 丹麦语", da: "🇩🇰 丹麦语",
+    finnish: "🇫🇮 芬兰语", fi: "🇫🇮 芬兰语",
+    norwegian: "🇳🇴 挪威语", no: "🇳🇴 挪威语",
+    czech: "🇨🇿 捷克语", cs: "🇨🇿 捷克语",
+    slovak: "🇸🇰 斯洛伐克语", sk: "🇸🇰 斯洛伐克语",
+    romanian: "🇷🇴 罗马尼亚语", ro: "🇷🇴 罗马尼亚语",
+    hungarian: "🇭🇺 匈牙利语", hu: "🇭🇺 匈牙利语",
+    greek: "🇬🇷 希腊语", el: "🇬🇷 希腊语",
+    hebrew: "🇮🇱 希伯来语", he: "🇮🇱 希伯来语",
+    persian: "🇮🇷 波斯语", fa: "🇮🇷 波斯语",
+    urdu: "🇵🇰 乌尔都语", ur: "🇵🇰 乌尔都语",
+    bengali: "🇧🇩 孟加拉语", bn: "🇧🇩 孟加拉语",
+    tamil: "🇮🇳 泰米尔语", ta: "🇮🇳 泰米尔语",
+    swahili: "🌍 斯瓦希里语", sw: "🌍 斯瓦希里语",
+    malagasy: "🇲🇬 马达加斯加语", mg: "🇲🇬 马达加斯加语",
+    amharic: "🇪🇹 阿姆哈拉语", am: "🇪🇹 阿姆哈拉语",
+    somali: "🇸🇴 索马里语", so: "🇸🇴 索马里语",
+    hausa: "🇳🇬 豪萨语", ha: "🇳🇬 豪萨语",
+    yoruba: "🇳🇬 约鲁巴语", yo: "🇳🇬 约鲁巴语",
+    khmer: "🇰🇭 高棉语", km: "🇰🇭 高棉语",
+    lao: "🇱🇦 老挝语", lo: "🇱🇦 老挝语",
+    myanmar: "🇲🇲 缅甸语", my: "🇲🇲 缅甸语",
+    nepali: "🇳🇵 尼泊尔语", ne: "🇳🇵 尼泊尔语",
+    tagalog: "🇵🇭 菲律宾语", tl: "🇵🇭 菲律宾语", fil: "🇵🇭 菲律宾语",
+    catalan: "🇪🇸 加泰罗尼亚语", ca: "🇪🇸 加泰罗尼亚语",
+    croatian: "🇭🇷 克罗地亚语", hr: "🇭🇷 克罗地亚语",
+    serbian: "🇷🇸 塞尔维亚语", sr: "🇷🇸 塞尔维亚语",
+    bulgarian: "🇧🇬 保加利亚语", bg: "🇧🇬 保加利亚语",
+    lithuanian: "🇱🇹 立陶宛语", lt: "🇱🇹 立陶宛语",
+    latvian: "🇱🇻 拉脱维亚语", lv: "🇱🇻 拉脱维亚语",
+    estonian: "🇪🇪 爱沙尼亚语", et: "🇪🇪 爱沙尼亚语",
+    slovenian: "🇸🇮 斯洛文尼亚语", sl: "🇸🇮 斯洛文尼亚语",
+    afrikaans: "🇿🇦 南非荷兰语", af: "🇿🇦 南非荷兰语"
   };
 
   const rawLang   = (data.language || "").trim();
   const langCode  = rawLang.toLowerCase();
-  const langLabel = LANG_MAP[langCode] || (rawLang ? `🌐 ${rawLang}` : "");
+  const langBase  = langCode.split(/[-_]/)[0];
+  const langLabel = LANG_MAP[langCode] || LANG_MAP[langBase] || (rawLang ? `🌐 ${rawLang}` : "");
   const fullText  = (data.zh ? data.zh + "\n----------\n" : "") + (data.text || "");
 
   // Header
@@ -2116,7 +2404,9 @@ function showSpeechModal(data, fromCache) {
   copyAllBtn.style.flex = "1";
   copyAllBtn.textContent = "📋 复制全部";
   copyAllBtn.onclick = () => {
-    navigator.clipboard.writeText(fullText).then(() => showToast("📋 全部台词与翻译已复制"));
+    navigator.clipboard.writeText(fullText)
+      .then(() => showToast("📋 全部台词与翻译已复制"))
+      .catch(() => showToast("⚠️ 复制失败，请手动选中复制", "#d93025"));
   };
 
   if (data.zh) {
@@ -2124,7 +2414,9 @@ function showSpeechModal(data, fromCache) {
     copyZhBtn.className = "fbs-btn fbs-btn-sec";
     copyZhBtn.textContent = "📋 仅中文";
     copyZhBtn.onclick = () => {
-      navigator.clipboard.writeText(data.zh).then(() => showToast("📋 中文翻译已复制"));
+      navigator.clipboard.writeText(data.zh)
+        .then(() => showToast("📋 中文翻译已复制"))
+        .catch(() => showToast("⚠️ 复制失败，请手动选中复制", "#d93025"));
     };
     btnBar.appendChild(copyZhBtn);
   }
@@ -2162,6 +2454,10 @@ function showSpeechModal(data, fromCache) {
 
 // ── 高清大图灯箱预览 ──────────────────────────────────────────
 function openImageLightbox(base64) {
+  if (typeof fbsState.activeLightboxCleanup === "function") {
+    fbsState.activeLightboxCleanup();
+    fbsState.activeLightboxCleanup = null;
+  }
   const existing = document.getElementById("fbs-lightbox");
   if (existing) existing.remove();
 
@@ -2181,8 +2477,12 @@ function openImageLightbox(base64) {
   };
   function closeLightbox() {
     document.removeEventListener("keydown", onKeyDown);
+    if (fbsState.activeLightboxCleanup === closeLightbox) {
+      fbsState.activeLightboxCleanup = null;
+    }
     overlay.remove();
   }
+  fbsState.activeLightboxCleanup = closeLightbox;
 
   overlay.addEventListener("click", closeLightbox);
   document.addEventListener("keydown", onKeyDown);
@@ -2191,7 +2491,7 @@ function openImageLightbox(base64) {
   document.body.appendChild(overlay);
 }
 
-// ── 视频截图（对超出视口的竖屏视频做安全边界裁剪，防黑边/越界）──
+// ── 视频截图（采用 clientWidth/clientHeight 规避滚动条裁剪偏移）──
 function handleVideoCapture(isContinuous) {
   const video = findActiveVideo();
   if (!video) {
@@ -2200,8 +2500,8 @@ function handleVideoCapture(isContinuous) {
     return;
   }
   const r = video.getBoundingClientRect();
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const vh = document.documentElement.clientHeight || window.innerHeight;
   const x1 = Math.max(0, r.left);
   const y1 = Math.max(0, r.top);
   const x2 = Math.min(vw, r.right);
@@ -2219,7 +2519,7 @@ function handleVideoCapture(isContinuous) {
   }, () => handleVideoCapture(true));
 }
 
-// ── 框选截图 ──────────────────────────────────────────────────
+// ── 框选截图（支持 ESC 取消 + 窗口外松手完成 + 防止页面文本误选）──
 function handleAreaCapture(isContinuous) {
   const oldOverlay = document.getElementById("fbs-select-overlay");
   if (oldOverlay) oldOverlay.remove();
@@ -2232,29 +2532,31 @@ function handleAreaCapture(isContinuous) {
   document.body.appendChild(overlay);
 
   let sx = 0, sy = 0, drawing = false;
-  overlay.addEventListener("mousedown", (e) => {
-    drawing = true;
-    sx = e.clientX;
-    sy = e.clientY;
-    box.style.cssText = "display:block;left:" + sx + "px;top:" + sy + "px;width:0;height:0;";
-  });
-  overlay.addEventListener("mousemove", (e) => {
-    if (!drawing) return;
-    box.style.width  = Math.abs(e.clientX - sx) + "px";
-    box.style.height = Math.abs(e.clientY - sy) + "px";
-    box.style.left   = Math.min(e.clientX, sx) + "px";
-    box.style.top    = Math.min(e.clientY, sy) + "px";
-  });
-  overlay.addEventListener("mouseup", (e) => {
+  const cleanupOverlay = () => {
+    window.removeEventListener("mouseup", onMouseUp);
+    document.removeEventListener("keydown", onKeyDown);
+    if (overlay.parentNode) overlay.remove();
+  };
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") {
+      drawing = false;
+      cleanupOverlay();
+    }
+  };
+  const onMouseUp = (e) => {
     if (!drawing) return;
     drawing = false;
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const ex = Math.max(0, Math.min(vw, e.clientX));
+    const ey = Math.max(0, Math.min(vh, e.clientY));
     const rect = {
-      x: Math.min(sx, e.clientX),
-      y: Math.min(sy, e.clientY),
-      width: Math.abs(sx - e.clientX),
-      height: Math.abs(sy - e.clientY)
+      x: Math.min(sx, ex),
+      y: Math.min(sy, ey),
+      width: Math.abs(sx - ex),
+      height: Math.abs(sy - ey)
     };
-    overlay.remove();
+    cleanupOverlay();
     if (rect.width > 10 && rect.height > 10) {
       captureAndShow({
         title: getPageTitle(),
@@ -2262,59 +2564,103 @@ function handleAreaCapture(isContinuous) {
         platform: detectPlatform().name,
         metrics: extractEngagementMetrics(),
         rect,
-        vw: window.innerWidth,
-        vh: window.innerHeight,
+        vw,
+        vh,
         isContinuous: Boolean(isContinuous)
       }, () => handleAreaCapture(true));
     }
+  };
+
+  overlay.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    drawing = true;
+    sx = e.clientX;
+    sy = e.clientY;
+    box.style.cssText = "display:block;left:" + sx + "px;top:" + sy + "px;width:0;height:0;";
   });
+  overlay.addEventListener("mousemove", (e) => {
+    if (!drawing) return;
+    e.preventDefault();
+    box.style.width  = Math.abs(e.clientX - sx) + "px";
+    box.style.height = Math.abs(e.clientY - sy) + "px";
+    box.style.left   = Math.min(e.clientX, sx) + "px";
+    box.style.top    = Math.min(e.clientY, sy) + "px";
+  });
+  window.addEventListener("mouseup", onMouseUp);
+  document.addEventListener("keydown", onKeyDown);
 }
 
-// ── 截图裁剪（遇 Chrome 截图频控自动重试一次，失败时显示明确原因）──
+// ── 截图裁剪（截屏瞬间隐藏插件浮层防入画 + 遇频控自动重试）──
 function captureAndShow(info, captureAgain) {
-  function attemptCapture(retryLeft) {
-    chrome.runtime.sendMessage({ action: "captureTab" }, (res) => {
-      const runtimeErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : "";
-      if (!res || !res.success) {
-        const errMsg = (res && res.error) || runtimeErr || "未知错误";
-        if (retryLeft > 0 && /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(errMsg)) {
-          setTimeout(() => attemptCapture(retryLeft - 1), 600);
-          return;
-        }
-        if (/all_urls|activeTab/i.test(errMsg)) {
-          showToast("❌ 截图权限未就绪：请先点一次右上角 📸 图标，或在扩展「详情 → 网站访问权限」设为「在所有网站上」", "#d93025");
-          return;
-        }
-        showToast("❌ 截图失败：" + errMsg + "（如刚更新插件，请刷新页面重试）", "#d93025");
-        return;
+  const uiIds = ["fbs-float-bar", "fbs-toast", "fbs-modal", "fbs-record-bar"];
+  const hiddenBackups = [];
+  const hideExtUi = () => {
+    hiddenBackups.length = 0;
+    uiIds.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) {
+        hiddenBackups.push({ el, vis: el.style.visibility });
+        el.style.visibility = "hidden";
       }
-      const img = new Image();
-      img.src = res.dataUrl;
-      img.onload = function() {
-        const canvas = document.createElement("canvas");
-        canvas.width  = Math.max(1, Math.round(info.rect.width));
-        canvas.height = Math.max(1, Math.round(info.rect.height));
-        const ctx = canvas.getContext("2d");
-        const sx = img.width  / info.vw;
-        const sy = img.height / info.vh;
-        ctx.drawImage(
-          img,
-          info.rect.x * sx, info.rect.y * sy,
-          info.rect.width * sx, info.rect.height * sy,
-          0, 0, canvas.width, canvas.height
-        );
-        showSaveModal(canvas.toDataURL("image/jpeg", 0.9), info, captureAgain);
-      };
-      img.onerror = function() {
-        showToast("❌ 截图图片解析失败，请重试", "#d93025");
-      };
     });
+  };
+  const restoreExtUi = () => {
+    hiddenBackups.forEach(({ el, vis }) => {
+      try { el.style.visibility = vis; } catch (e) {}
+    });
+    hiddenBackups.length = 0;
+  };
+
+  function attemptCapture(retryLeft) {
+    hideExtUi();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      chrome.runtime.sendMessage({ action: "captureTab" }, (res) => {
+        restoreExtUi();
+        const runtimeErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : "";
+        if (!res || !res.success) {
+          const errMsg = (res && res.error) || runtimeErr || "未知错误";
+          if (retryLeft > 0 && /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(errMsg)) {
+            setTimeout(() => attemptCapture(retryLeft - 1), 600);
+            return;
+          }
+          if (/all_urls|activeTab/i.test(errMsg)) {
+            showToast("❌ 截图权限未就绪：请先点一次右上角 📸 图标，或在扩展「详情 → 网站访问权限」设为「在所有网站上」", "#d93025");
+            return;
+          }
+          showToast("❌ 截图失败：" + errMsg + "（如刚更新插件，请刷新页面重试）", "#d93025");
+          return;
+        }
+        const img = new Image();
+        img.src = res.dataUrl;
+        img.onload = function() {
+          const canvas = document.createElement("canvas");
+          canvas.width  = Math.max(1, Math.round(info.rect.width));
+          canvas.height = Math.max(1, Math.round(info.rect.height));
+          const ctx = canvas.getContext("2d");
+          const sx = img.width  / info.vw;
+          const sy = img.height / info.vh;
+          ctx.drawImage(
+            img,
+            info.rect.x * sx, info.rect.y * sy,
+            info.rect.width * sx, info.rect.height * sy,
+            0, 0, canvas.width, canvas.height
+          );
+          showSaveModal(canvas.toDataURL("image/jpeg", 0.9), info, captureAgain);
+        };
+        img.onerror = function() {
+          showToast("❌ 截图图片解析失败，请重试", "#d93025");
+        };
+      });
+    }));
   }
-  setTimeout(() => attemptCapture(1), 200);
+  setTimeout(() => attemptCapture(1), 120);
 }
 
-// ── Toast ─────────────────────────────────────────────────────
+// ── Toast（避让顶部录音条 + 双定时器防误删）──────────────────
 function showToast(text, color) {
+  if (window._fbsToast) { clearTimeout(window._fbsToast); window._fbsToast = null; }
+  if (window._fbsToastRemove) { clearTimeout(window._fbsToastRemove); window._fbsToastRemove = null; }
   let t = document.getElementById("fbs-toast");
   if (!t) {
     t = document.createElement("div");
@@ -2322,12 +2668,15 @@ function showToast(text, color) {
     document.body.appendChild(t);
   }
   t.textContent = text;
-  t.className = "fbs-toast-show";
+  const hasRecordBar = Boolean(document.getElementById("fbs-record-bar"));
+  t.className = hasRecordBar ? "fbs-toast-show fbs-toast-below-bar" : "fbs-toast-show";
   t.style.backgroundColor = color || "rgba(0,0,0,0.85)";
-  if (window._fbsToast) clearTimeout(window._fbsToast);
   window._fbsToast = setTimeout(() => {
-    t.className = "fbs-toast-hide";
-    setTimeout(() => { if (t.parentNode) t.remove(); }, 400);
+    t.className = hasRecordBar ? "fbs-toast-hide fbs-toast-below-bar" : "fbs-toast-hide";
+    window._fbsToastRemove = setTimeout(() => {
+      if (t.parentNode) t.remove();
+      window._fbsToastRemove = null;
+    }, 400);
   }, 3200);
 }
 
@@ -2352,6 +2701,9 @@ function showSaveModal(base64, info, captureAgain) {
   function closeModalAndCleanup() {
     if (modalClosed) return;
     modalClosed = true;
+    if (fbsState.activeModalCleanup === closeModalAndCleanup) {
+      fbsState.activeModalCleanup = null;
+    }
     if (ocrDebounceTimer) {
       clearTimeout(ocrDebounceTimer);
       ocrDebounceTimer = null;
@@ -2559,7 +2911,9 @@ function showSaveModal(base64, info, captureAgain) {
   copyNotesBtn.textContent = "📋 复制";
   copyNotesBtn.addEventListener("click", () => {
     if (!notesText.value.trim()) { showToast("⚠️ 内容框为空"); return; }
-    navigator.clipboard.writeText(notesText.value).then(() => showToast("📋 内容已复制"));
+    navigator.clipboard.writeText(notesText.value)
+      .then(() => showToast("📋 内容已复制"))
+      .catch(() => showToast("⚠️ 复制失败，请手动选中复制", "#d93025"));
   });
   const clearNotesBtn = document.createElement("button");
   clearNotesBtn.type = "button";
@@ -2665,14 +3019,28 @@ function showSaveModal(base64, info, captureAgain) {
         }
         bodyWrap.appendChild(ocrRow);
 
+        function applyOcrTextSafely(newOcrBlock, prevOcrBlock) {
+          const cur = notesText.value;
+          if (!cur.trim()) {
+            notesText.value = newOcrBlock;
+          } else if (prevOcrBlock && cur.endsWith(prevOcrBlock)) {
+            notesText.value = cur.slice(0, cur.length - prevOcrBlock.length) + newOcrBlock;
+          } else if (cur.trim() === prevOcrBlock) {
+            notesText.value = newOcrBlock;
+          } else {
+            notesText.value = cur.trimEnd() + "\n\n" + newOcrBlock;
+          }
+          updateCharCount();
+        }
+
         function runOcrFlow() {
           if (modalClosed || !ocrCheck.checked) return;
 
-          // 命中同图缓存：0 请求直接秒填
+          // 命中同图缓存：0 请求直接秒填（不覆盖用户已手写的笔记）
           const cached = fbsState.ocrCache.get(imgFp);
           if (cached) {
-            notesText.value = cached.zh ? (cached.zh + "\n----------\n" + cached.text) : cached.text;
-            updateCharCount();
+            const block = cached.zh ? (cached.zh + "\n----------\n" + cached.text) : cached.text;
+            if (block) applyOcrTextSafely(block, "");
             ocrLbl.textContent = cached.empty
               ? "🔍 未识别到文字（缓存）"
               : "⚡ 已命中同图缓存（0 次消耗）";
@@ -2694,44 +3062,44 @@ function showSaveModal(base64, info, captureAgain) {
             imageBase64: base64,
             requestId: reqId
           }, (res) => {
+            const rtErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : "";
             if (modalClosed || activeOcrReqId !== reqId) return;
             ocrSpin.style.display = "none";
             ocrCheck.disabled = false;
 
             if (res && res.cancelled) return;
 
-            if (res && res.success) {
+            if (!rtErr && res && res.success) {
               if (res.empty) {
                 rememberOcrCache(imgFp, { empty: true, text: "", zh: "" });
                 ocrLbl.textContent = "🔍 未识别到文字";
               } else {
-                notesText.value = res.text;
-                updateCharCount();
+                const rawOcrBlock = res.text;
+                applyOcrTextSafely(rawOcrBlock, "");
                 ocrLbl.textContent = "🔄 正在翻译中...";
                 chrome.runtime.sendMessage({
                   action: "translateText",
                   text: res.text,
                   requestId: reqId
                 }, (tr) => {
+                  const trErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : "";
                   if (modalClosed || activeOcrReqId !== reqId) return;
                   if (tr && tr.cancelled) return;
-                  if (tr && tr.success && tr.zh) {
-                    notesText.value = tr.zh + "\n----------\n" + res.text;
-                    updateCharCount();
+                  if (!trErr && tr && tr.success && tr.zh) {
+                    applyOcrTextSafely(tr.zh + "\n----------\n" + res.text, rawOcrBlock);
                     rememberOcrCache(imgFp, { text: res.text, zh: tr.zh, ocrRemain: res.ocrRemain });
                     ocrLbl.textContent = res.ocrEngine === "Gemini 视觉识图"
                       ? "✅ Gemini 视觉识图+翻译完成"
                       : ("✅ 识别+翻译完成（本月剩余 " + res.ocrRemain + " 次）");
                   } else {
-                    rememberOcrCache(imgFp, { text: res.text, zh: "", ocrRemain: res.ocrRemain });
                     ocrLbl.textContent = res.ocrEngine === "Gemini 视觉识图"
-                      ? "✅ Gemini 视觉识图完成"
-                      : ("✅ 识别完成（本月剩余 " + res.ocrRemain + " 次）");
+                      ? "✅ Gemini 视觉识图完成（翻译暂不可用）"
+                      : ("✅ 识别完成（本月剩余 " + res.ocrRemain + " 次，翻译暂不可用）");
                   }
                 });
               }
             } else {
-              ocrLbl.textContent = "❌ " + (res?.error || "识别失败");
+              ocrLbl.textContent = "❌ " + (res?.error || rtErr || "识别失败");
               ocrCheck.checked = false;
             }
           });
@@ -2849,7 +3217,7 @@ function showSaveModal(base64, info, captureAgain) {
     todayOpt.value = todayStr;
     todayOpt.textContent = "📅 " + todayStr + "（今天）";
 
-    const list = data.categories || ["默认", "灵感素材", "竞品分析", "视频剪辑"];
+    const list = (Array.isArray(data.categories) && data.categories.length > 0) ? data.categories : DEFAULT_CATEGORIES.slice();
 
     if (useDateMode) {
       selectCat.appendChild(todayOpt);
@@ -2882,15 +3250,23 @@ function showSaveModal(base64, info, captureAgain) {
     addCatInline.addEventListener("click", () => {
       const val = prompt("请输入新分类名称：");
       if (!val || !val.trim()) return;
-      const trimmed = val.trim();
+      const trimmed = val.trim().slice(0, 40);
       chrome.storage.local.get(["categories"], (d) => {
-        const l = d.categories || [];
-        if (!l.includes(trimmed)) l.push(trimmed);
+        const l = (Array.isArray(d?.categories) && d.categories.length > 0) ? d.categories.slice() : DEFAULT_CATEGORIES.slice();
+        if (!l.includes(trimmed)) {
+          if (l.length >= 50) {
+            showToast("⚠️ 分类数量已达 50 个上限", "#d93025");
+            return;
+          }
+          l.push(trimmed);
+        }
         chrome.storage.local.set({ categories: l, lastSelectedCategory: trimmed }, () => {
-          const o = document.createElement("option");
-          o.value = trimmed;
-          o.textContent = trimmed;
-          selectCat.insertBefore(o, useDateMode ? selectCat.options[1] : selectCat.options[0]);
+          if (![...selectCat.options].some((o) => o.value === trimmed)) {
+            const o = document.createElement("option");
+            o.value = trimmed;
+            o.textContent = trimmed;
+            selectCat.insertBefore(o, useDateMode ? selectCat.options[1] : selectCat.options[0]);
+          }
           selectCat.value = trimmed;
         });
       });
@@ -2914,15 +3290,7 @@ function showSaveModal(base64, info, captureAgain) {
 
       const dateStr = getLocalTodayStr();
 
-      let videoId = "";
-      const patterns = [
-        /reels\/(\d+)/, /[?&]v=([\w-]+)/, /\/video\/(\d+)/,
-        /\/reel\/([\w-]+)/, /\/p\/([\w-]+)/, /\/pin\/(\d+)/, /\/shorts\/([\w-]+)/
-      ];
-      for (const p of patterns) {
-        const m = info.url.match(p);
-        if (m) { videoId = m[1]; break; }
-      }
+      let videoId = extractUniqueVideoIdFromUrl(info.url);
       if (!videoId) {
         let hash = 0;
         for (let i = 0; i < info.url.length; i++) {
@@ -2963,12 +3331,16 @@ function showSaveModal(base64, info, captureAgain) {
         onFail(chrome.runtime.lastError.message || "后台通信失败");
         return;
       }
-      if (res && (res.status === "success" || res.success)) onSuccess();
+      if (res && (res.status === "success" || res.success)) onSuccess(res);
       else onFail(res?.message || res?.error || "上传失败，请检查配置");
     });
   }
 
+  let isSubmitting = false;
+
   submitBtn.addEventListener("click", () => {
+    if (isSubmitting) return;
+    isSubmitting = true;
     stateDiv.style.display = "block";
     stateDiv.style.color   = "#1877f2";
     stateDiv.textContent   = "⏳ 正在上传到谷歌网盘...";
@@ -2977,6 +3349,7 @@ function showSaveModal(base64, info, captureAgain) {
 
     buildPayload((payload, err) => {
       if (err) {
+        isSubmitting = false;
         stateDiv.style.color = "#d93025";
         stateDiv.textContent = err;
         submitBtn.disabled = false;
@@ -2985,13 +3358,20 @@ function showSaveModal(base64, info, captureAgain) {
       }
       doUpload(
         payload,
-        () => {
-          stateDiv.style.color = "#137333";
-          stateDiv.textContent = "✅ 上传成功！";
+        (res) => {
+          isSubmitting = false;
+          if (res && res.oldGasMetricsWarning) {
+            stateDiv.style.color = "#b45309";
+            stateDiv.textContent = "⚠️ 截图已上传，但线上 GAS 为旧版未写「互动独立一行」：请更新部署新版 apps_script.gs（管理部署 → 新版本）";
+          } else {
+            stateDiv.style.color = "#137333";
+            stateDiv.textContent = "✅ 上传成功！";
+          }
           submitBtn.disabled = false;
           continueBtn.disabled = false;
         },
         (e) => {
+          isSubmitting = false;
           stateDiv.style.color = "#d93025";
           stateDiv.textContent = "❌ " + e;
           submitBtn.disabled = false;
@@ -3002,8 +3382,15 @@ function showSaveModal(base64, info, captureAgain) {
   });
 
   continueBtn.addEventListener("click", () => {
+    if (isSubmitting) return;
+    isSubmitting = true;
+    submitBtn.disabled = true;
+    continueBtn.disabled = true;
     buildPayload((payload, err) => {
       if (err) {
+        isSubmitting = false;
+        submitBtn.disabled = false;
+        continueBtn.disabled = false;
         showToast(err, "#d93025");
         return;
       }
@@ -3011,7 +3398,13 @@ function showSaveModal(base64, info, captureAgain) {
       showToast("📤 后台上传中...", "#1877f2");
       doUpload(
         payload,
-        () => showToast("✅ 上传成功！", "#24b263"),
+        (res) => {
+          if (res && res.oldGasMetricsWarning) {
+            showToast("⚠️ 已上传，但线上 GAS 为旧版未写「互动独立一行」，请更新部署新版 apps_script.gs", "#b45309");
+          } else {
+            showToast("✅ 上传成功！", "#24b263");
+          }
+        },
         (e) => showToast("❌ " + e, "#d93025")
       );
       if (captureAgain) captureAgain();

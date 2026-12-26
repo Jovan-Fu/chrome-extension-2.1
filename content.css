@@ -11,12 +11,14 @@
   background: #ffffff;
   border-radius: 23px;
   box-shadow: 0 4px 15px rgba(0, 0, 0, 0.2);
-  z-index: 99999998;
+  z-index: 2147483640;
   display: flex;
   flex-direction: column;
   align-items: center;
   padding: 10px 0;
   box-sizing: border-box;
+  direction: ltr;
+  text-align: left;
   user-select: none;
   border: 1px solid #e4e6eb;
   transition: transform 0.2s ease, opacity 0.2s ease;
@@ -27,6 +29,7 @@
   height: 36px;
   border-radius: 50%;
   border: none;
+  padding: 0;
   background: transparent;
   cursor: pointer;
   display: flex;
@@ -95,7 +98,7 @@
   width: 100vw;
   height: 100vh;
   background: rgba(0, 0, 0, 0.4);
-  z-index: 99999999;
+  z-index: 2147483644;
   cursor: crosshair;
 }
 
@@ -107,7 +110,7 @@
   pointer-events: none;
 }
 
-/* 3. 保存悬浮确认卡片样式（v2.3 加宽加高 + 支持一键展开大窗 + 内部滚动） */
+/* 3. 保存悬浮确认卡片样式（v2.4 加宽加高 + 支持一键展开大窗 + 内部滚动） */
 #fbs-modal {
   position: fixed;
   bottom: 16px;
@@ -118,10 +121,12 @@
   background: #ffffff;
   border-radius: 14px;
   box-shadow: 0 10px 36px rgba(0, 0, 0, 0.22);
-  z-index: 999999999;
+  z-index: 2147483641;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   padding: 14px 16px;
   box-sizing: border-box;
+  direction: ltr;
+  text-align: left;
   border: 1px solid #dddfe2;
   animation: fbs-slide 0.22s ease-out;
   color: #1c1e21;
@@ -251,13 +256,14 @@
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.86);
-  z-index: 1000000005;
+  z-index: 2147483645;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   padding: 24px;
   box-sizing: border-box;
+  direction: ltr;
   cursor: zoom-out;
   font-family: system-ui, -apple-system, sans-serif;
 }
@@ -324,7 +330,7 @@
 
 .fbs-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
   gap: 5px;
 }
 
@@ -363,6 +369,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   margin: 6px 0 8px 0;
   padding: 6px 8px;
@@ -546,21 +553,26 @@
   color: #ffffff;
   font-size: 13px;
   font-weight: bold;
-  z-index: 1000000006;
+  z-index: 2147483646;
   pointer-events: none;
   font-family: system-ui, -apple-system, sans-serif;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
-  transition: opacity 0.3s ease, transform 0.3s ease;
+  transition: opacity 0.3s ease, transform 0.3s ease, top 0.2s ease;
   max-width: 85vw;
   text-align: center;
+  direction: ltr;
 }
 
-.fbs-toast-show {
+#fbs-toast.fbs-toast-below-bar {
+  top: 76px;
+}
+
+#fbs-toast.fbs-toast-show {
   opacity: 1;
   transform: translate(-50%, 0);
 }
 
-.fbs-toast-hide {
+#fbs-toast.fbs-toast-hide {
   opacity: 0;
   transform: translate(-50%, -20px);
 }
@@ -568,7 +580,7 @@
 /* 5. 视频台词识别弹窗与录音悬浮条样式 */
 #fbs-record-bar {
   position: fixed;
-  top: 22px;
+  top: 20px;
   left: 50%;
   transform: translateX(-50%);
   background: #ffffff;
@@ -576,7 +588,7 @@
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
   border-radius: 25px;
   padding: 8px 16px;
-  z-index: 1000000001;
+  z-index: 2147483643;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -586,6 +598,9 @@
   max-width: 92vw;
   width: max-content;
   flex-wrap: wrap;
+  box-sizing: border-box;
+  direction: ltr;
+  text-align: left;
 }
 
 #fbs-record-text {
@@ -655,7 +670,7 @@
   background: #d0e8ff;
 }
 
-/* 语音识别结果卡片（v2.3 加宽加高 + 支持全屏预览） */
+/* 语音识别结果卡片（v2.4 加宽加高 + 支持全屏预览） */
 #fbs-speech-modal {
   position: fixed;
   top: 50%;
@@ -668,9 +683,11 @@
   max-width: 92vw;
   max-height: 88vh;
   padding: 16px 18px;
-  z-index: 1000000002;
+  z-index: 2147483642;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   box-sizing: border-box;
+  direction: ltr;
+  text-align: left;
   display: flex;
   flex-direction: column;
   color: #1c1e21;
@@ -713,7 +730,7 @@
 
 .fbs-speech-content {
   flex: 1;
-  min-height: 280px;
+  min-height: 220px;
   max-height: 58vh;
   overflow-y: auto;
   border: 1px solid #ced4da;
@@ -724,7 +741,6 @@
   background: #f8f9fa;
   color: #212529;
   user-select: text;
-  resize: vertical;
 }
 
 #fbs-speech-modal.fbs-speech-expanded .fbs-speech-content {

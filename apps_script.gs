@@ -7,7 +7,7 @@
 //
 //  核心特性：
 //  1. 开箱即用：无需配置额外访问令牌；网盘截图默认凭链接可见，表格直接显示高清缩略图。
-//  2. 支持受限文档：配合插件「⚙️ 配置」导入的高低配 GCP 服务账号 JSON，自动打通受限表格/网盘读写。
+//  2. 支持受限文档：配合插件「⚙️ 配置」导入对应权限的 GCP 服务账号 JSON，自动打通受限表格/网盘读写。
 //  3. 内置三引擎后端中转（Google Gemini / NVIDIA NIM / Groq），解决全局 VPN 403 与地区限制。
 //  4. 实时扫描表格真实可见日期/分类 + 互动独立行/列 + 三档重要度底色高亮（一般不串色）。
 // ============================================================
@@ -27,14 +27,16 @@ var ALLOWED_GROQ_CHAT_MODELS_ = {
 
 var ALLOWED_GROQ_WHISPER_MODELS_ = {
   "whisper-large-v3-turbo": true,
-  "whisper-large-v3": true,
-  "distil-whisper-large-v3-en": true
+  "whisper-large-v3": true
 };
 
 var ALLOWED_NVIDIA_MODELS_ = {
+  "meta/llama-4-scout-17b-16e-instruct": true,
+  "nvidia/nemotron-3.5-lightning-30b-a3b": true,
+  "nvidia/nemotron-3-ultra-550b-a55b": true,
+  "google/gemma-4-31b-it": true,
+  "mistralai/mistral-large-3-675b-instruct-2512": true,
   "meta/llama-3.3-70b-instruct": true,
-  "qwen/qwen2.5-72b-instruct": true,
-  "deepseek-ai/deepseek-v3.2": true,
   "google/gemma-3-27b-it": true,
   "mistralai/mistral-large-2-instruct": true
 };
@@ -132,7 +134,12 @@ function doPost(e) {
     }
     if (!base64Data) return jsonOutput_({ status: "error", message: "截图图片数据为空" });
 
-    var decodedImg = Utilities.base64Decode(base64Data);
+    var decodedImg;
+    try {
+      decodedImg = Utilities.base64Decode(base64Data);
+    } catch (b64Err) {
+      return jsonOutput_({ status: "error", httpCode: 400, message: "截图图片 Base64 数据无效" });
+    }
     if (!decodedImg || decodedImg.length === 0) {
       return jsonOutput_({ status: "error", message: "截图图片解码为空" });
     }
@@ -170,8 +177,8 @@ function doPost(e) {
         var deployerEmail = "";
         try { deployerEmail = Session.getEffectiveUser().getEmail(); } catch (errUser) {}
         if (deployerEmail) {
-          grantDrivePermission_(parentFolderId, deployerEmail, saToken, "writer");
-          grantDrivePermission_(sheetId, deployerEmail, saToken, "writer");
+          grantDrivePermissionOnce_(parentFolderId, deployerEmail, saToken, "writer");
+          grantDrivePermissionOnce_(sheetId, deployerEmail, saToken, "writer");
         }
       } catch (saErr) {
         console.warn("服务账号授权记录: " + saErr.message);
@@ -181,7 +188,7 @@ function doPost(e) {
     // 1. 处理网盘文件夹与上传图片
     var fileId = "";
     var videoFolderId = "";
-    var timestamp = Utilities.formatDate(new Date(), "GMT+8", "HH-mm-ss");
+    var timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "HH-mm-ss");
     var fileName  = platform + "_截图_" + timestamp + ".jpg";
     var folderResourceKey = extractResourceKey_(data.folderId);
     var activeDeployerEmail = "";
@@ -268,12 +275,19 @@ function doPost(e) {
     var downloadUrl      = "https://drive.google.com/uc?export=download&id=" + safeFileId;
     var folderUrl        = "https://drive.google.com/drive/folders/" + safeVideoFldId;
 
-    // 2. 打开表格，定位 Sheet（带并发锁）
+    // 2. 打开表格，定位 Sheet（带并发锁；加锁失败拒绝并发写防表格错位）
     var lock = LockService.getScriptLock();
     var hasLock = false;
     try {
       hasLock = lock.tryLock(30000);
     } catch (errLock) {}
+    if (!hasLock) {
+      return jsonOutput_({
+        status: "error",
+        httpCode: 503,
+        message: "当前同时上传人数较多，表格写入繁忙，请稍候 3 秒后重试"
+      });
+    }
 
     try {
       var ss;
@@ -323,7 +337,14 @@ function doPost(e) {
       }
     }
 
-    return jsonOutput_({ status: "success", message: "上传成功", version: "2.4" });
+    return jsonOutput_({
+      status: "success",
+      message: "上传成功",
+      version: "2.4",
+      scriptVersion: "2.4",
+      supportsMetricsRow: true,
+      metricsRowWritten: optMetricsRow
+    });
 
   } catch (error) {
     console.error("doPost 未捕获异常: " + (error && error.stack ? error.stack : String(error)));
@@ -478,7 +499,12 @@ function handleGroqTranscribeRelay_(data) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "不允许的 Whisper 模型" });
   }
 
-  var audioBytes = Utilities.base64Decode(audioBase64);
+  var audioBytes;
+  try {
+    audioBytes = Utilities.base64Decode(audioBase64);
+  } catch (abErr) {
+    return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "音频 Base64 数据无效" });
+  }
   if (!audioBytes || audioBytes.length === 0) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "音频解码为空" });
   }
@@ -513,13 +539,9 @@ function handleGroqTranscribeRelay_(data) {
 var VERTEX_EXPRESS_BASE_ = "https://aiplatform.googleapis.com/v1/publishers/google/models";
 var VERTEX_EXPRESS_PROBE_MODELS_ = [
   "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
-  "gemini-3.1-flash-lite-preview",
-  "gemini-3-flash-preview",
   "gemini-3.8-flash",
-  "gemini-3.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.5-flash"
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite"
 ];
 
 function isVertexExpressKey_(key) {
@@ -532,11 +554,12 @@ function handleGeminiTestRelay_(data) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 geminiKey" });
   }
   if (isVertexExpressKey_(geminiKey)) {
-    var lastResp = null;
-    for (var i = 0; i < VERTEX_EXPRESS_PROBE_MODELS_.length; i++) {
-      var probeModel = VERTEX_EXPRESS_PROBE_MODELS_[i];
-      var probeUrl = VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(probeModel) + ":generateContent";
-      var pResp = UrlFetchApp.fetch(probeUrl, {
+    var reqs = [];
+    for (var idx = 0; idx < VERTEX_EXPRESS_PROBE_MODELS_.length; idx++) {
+      var m = VERTEX_EXPRESS_PROBE_MODELS_[idx];
+      var tc = m.indexOf("lite") !== -1 ? { thinkingLevel: "MINIMAL" } : { thinkingLevel: "LOW" };
+      reqs.push({
+        url: VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(m) + ":generateContent",
         method: "post",
         contentType: "application/json",
         headers: {
@@ -545,28 +568,60 @@ function handleGeminiTestRelay_(data) {
         },
         payload: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: "hi" }] }],
-          generationConfig: { maxOutputTokens: 4 }
+          generationConfig: { maxOutputTokens: 4, thinkingConfig: tc }
         }),
         muteHttpExceptions: true
       });
-      var pCode = pResp.getResponseCode();
-      if (pCode >= 200 && pCode < 300) {
-        return jsonOutput_({
-          status: "success",
-          ok: true,
-          httpCode: pCode,
-          data: {
-            models: [{ name: "models/" + probeModel, supportedGenerationMethods: ["generateContent"] }]
-          }
+    }
+
+    var resps = [];
+    if (typeof UrlFetchApp.fetchAll === "function") {
+      try {
+        resps = UrlFetchApp.fetchAll(reqs);
+      } catch (eAll) {
+        resps = [];
+      }
+    }
+    if (resps.length === 0) {
+      for (var i = 0; i < reqs.length; i++) {
+        try {
+          var singleResp = UrlFetchApp.fetch(reqs[i].url, reqs[i]);
+          resps.push(singleResp);
+          var sc = singleResp.getResponseCode();
+          if (sc >= 200 && sc < 300) break;
+          if (sc === 401 || sc === 403) break;
+        } catch (eSingle) {
+          resps.push(null);
+        }
+      }
+    }
+
+    var okModels = [];
+    var lastResp = null;
+    for (var j = 0; j < resps.length; j++) {
+      var r = resps[j];
+      if (!r) continue;
+      lastResp = r;
+      var code = r.getResponseCode();
+      if (code >= 200 && code < 300) {
+        okModels.push({
+          name: "models/" + VERTEX_EXPRESS_PROBE_MODELS_[j],
+          supportedGenerationMethods: ["generateContent"]
         });
       }
-      lastResp = pResp;
-      if (pCode === 404 || pCode === 429) {
-        continue;
-      }
-      return buildGroqRelayResponse_(pResp);
     }
-    return lastResp ? buildGroqRelayResponse_(lastResp) : jsonOutput_({ status: "error", httpCode: 404, ok: false, message: "未探测到可用 Vertex Express 模型" });
+    if (okModels.length > 0) {
+      return jsonOutput_({
+        status: "success",
+        relayVersion: "2.4",
+        ok: true,
+        httpCode: 200,
+        data: { models: okModels }
+      });
+    }
+    return lastResp
+      ? buildGroqRelayResponse_(lastResp)
+      : jsonOutput_({ status: "error", relayVersion: "2.4", httpCode: 404, ok: false, message: "未探测到可用 Vertex Express 模型" });
   }
 
   var resp = UrlFetchApp.fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", {
@@ -653,8 +708,11 @@ function handleGeminiGenerateRelay_(data) {
     }
     if (gc.thinkingConfig && typeof gc.thinkingConfig === "object" && !Array.isArray(gc.thinkingConfig)) {
       var cleanTc = {};
-      if (gc.thinkingConfig.thinkingLevel === "LOW" || gc.thinkingConfig.thinkingLevel === "MEDIUM" || gc.thinkingConfig.thinkingLevel === "HIGH" || gc.thinkingConfig.thinkingLevel === "MINIMAL") {
-        cleanTc.thinkingLevel = gc.thinkingConfig.thinkingLevel;
+      if (typeof gc.thinkingConfig.thinkingLevel === "string") {
+        var lvl = gc.thinkingConfig.thinkingLevel.trim().toUpperCase();
+        if (lvl === "MINIMAL" || lvl === "LOW" || lvl === "MEDIUM" || lvl === "HIGH" || lvl === "XHIGH") {
+          cleanTc.thinkingLevel = lvl;
+        }
       }
       if (gc.thinkingConfig.thinkingBudget !== undefined) {
         var gBudget = parseInt(gc.thinkingConfig.thinkingBudget, 10);
@@ -709,7 +767,7 @@ function handleNvidiaChatRelay_(data) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 nvidiaKey" });
   }
   var rawPayload = (data && data.payload && typeof data.payload === "object") ? data.payload : {};
-  var model = (typeof rawPayload.model === "string") ? rawPayload.model.trim() : "meta/llama-3.3-70b-instruct";
+  var model = (typeof rawPayload.model === "string") ? rawPayload.model.trim() : "meta/llama-4-scout-17b-16e-instruct";
   if (!ALLOWED_NVIDIA_MODELS_[model]) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "不支持的 NVIDIA 模型名称" });
   }
@@ -878,7 +936,10 @@ function applyCardStyle_(cardRange, dateCell, dateStr, importance) {
     .setBackground(null)
     .setBorder(false, false, false, false, false, false)
     .setFontColor("#000000")
-    .setFontWeight("normal");
+    .setFontWeight("normal")
+    .setFontSize(10)
+    .setWrap(false)
+    .setNumberFormat("General");
 
   if (importance === "important") {
     cardRange
@@ -918,7 +979,19 @@ function writePreviewCell_(cell, safeVideoUrl, safeImgUrl) {
   }
 }
 
-// ── 横排写入 ─────────────────────────────────────────────────
+function applyHorizontalRowHeights_(sheet, startRow, useMetricsRow, optDownload, optFolder, optNotes, optUrl, includeSpacer) {
+  var rowOffset = 0;
+  sheet.setRowHeight(startRow + rowOffset, 26);  rowOffset++;
+  sheet.setRowHeight(startRow + rowOffset, 160); rowOffset++;
+  if (useMetricsRow) { sheet.setRowHeight(startRow + rowOffset, 38); rowOffset++; }
+  if (optDownload)   { sheet.setRowHeight(startRow + rowOffset, 25); rowOffset++; }
+  if (optFolder)     { sheet.setRowHeight(startRow + rowOffset, 25); rowOffset++; }
+  if (optNotes)      { sheet.setRowHeight(startRow + rowOffset, 80); rowOffset++; }
+  if (optUrl)        { sheet.setRowHeight(startRow + rowOffset, 25); rowOffset++; }
+  if (includeSpacer) { sheet.setRowHeight(startRow + rowOffset, 16); }
+}
+
+// ── 横排写入（支持中途开关互动独立行无损扩容/防残留）────────────────
 function writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
                          downloadUrl, folderUrl, notes,
                          optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText) {
@@ -933,7 +1006,52 @@ function writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
 
   if (realMap[normCategory] !== undefined) {
     R = realMap[normCategory];
-    sheet.getRange(R, 4, TRACK_ROWS, 1).insertCells(SpreadsheetApp.Dimension.COLUMNS);
+
+    // 探测该分类当前实际占用的行跨度（到下一个分类之前，留出 1 行空白分隔行）
+    var nextCatRow = -1;
+    Object.keys(realMap).forEach(function(k) {
+      var kr = realMap[k];
+      if (kr > R && (nextCatRow === -1 || kr < nextCatRow)) {
+        nextCatRow = kr;
+      }
+    });
+    var existingSpan;
+    if (nextCatRow !== -1) {
+      existingSpan = Math.max(1, nextCatRow - R - 1);
+    } else {
+      var lastSheetRow = Math.max(sheet.getLastRow(), R + TRACK_ROWS - 1);
+      existingSpan = Math.max(1, lastSheetRow - R + 1);
+    }
+
+    // 若新开关组合使卡片行数增加（如中途开启「互动独立一行」），先安全插行扩容，绝不覆盖下方分类
+    if (TRACK_ROWS > existingSpan) {
+      var extraRows = TRACK_ROWS - existingSpan;
+      if (nextCatRow !== -1) {
+        sheet.insertRowsAfter(R + existingSpan - 1, extraRows);
+        var clrCols = Math.max(sheet.getLastColumn(), 4);
+        sheet.getRange(R + existingSpan, 1, extraRows, clrCols)
+          .setBackground(null)
+          .setBorder(false, false, false, false, false, false)
+          .setFontColor("#000000")
+          .setFontWeight("normal")
+          .setFontSize(10);
+        Object.keys(realMap).forEach(function(cat) {
+          if (realMap[cat] > R) realMap[cat] = realMap[cat] + extraRows;
+        });
+      }
+      existingSpan = TRACK_ROWS;
+    }
+
+    // 按完整槽位高度整体右移（即使关掉开关缩行也不会在 D 列残留上一张图的链接）
+    var shiftRows = Math.max(existingSpan, TRACK_ROWS);
+    sheet.getRange(R, 4, shiftRows, 1).insertCells(SpreadsheetApp.Dimension.COLUMNS);
+    if (shiftRows > TRACK_ROWS) {
+      sheet.getRange(R + TRACK_ROWS, 4, shiftRows - TRACK_ROWS, 1)
+        .clearContent()
+        .setBackground(null)
+        .setBorder(false, false, false, false, false, false);
+    }
+    applyHorizontalRowHeights_(sheet, R, useMetricsRow, optDownload, optFolder, optNotes, optUrl, nextCatRow !== -1);
   } else {
     var catHeight = TRACK_ROWS + 1;
     var hasExistingData = (sheet.getLastRow() >= 2);
@@ -945,7 +1063,8 @@ function writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
         .setBackground(null)
         .setBorder(false, false, false, false, false, false)
         .setFontColor("#000000")
-        .setFontWeight("normal");
+        .setFontWeight("normal")
+        .setFontSize(10);
 
       Object.keys(realMap).forEach(function(cat) {
         realMap[cat] = realMap[cat] + catHeight;
@@ -956,30 +1075,23 @@ function writeHorizontal(sheet, category, dateStr, videoUrl, imageUrlForSheet,
     sheet.getRange(R, 1)
       .setNumberFormat("@")
       .setValue(String(category))
+      .setFontSize(10)
       .setFontWeight("bold")
       .setFontColor("#000000")
       .setBackground(null);
 
-    var rowOffset = 0;
-    sheet.setRowHeight(R + rowOffset, 26);  rowOffset++;
-    sheet.setRowHeight(R + rowOffset, 160); rowOffset++;
-    if (useMetricsRow) { sheet.setRowHeight(R + rowOffset, 38); rowOffset++; }
-    if (optDownload)   { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
-    if (optFolder)     { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
-    if (optNotes)      { sheet.setRowHeight(R + rowOffset, 80); rowOffset++; }
-    if (optUrl)        { sheet.setRowHeight(R + rowOffset, 25); rowOffset++; }
-    sheet.setRowHeight(R + rowOffset, 16);
-
+    applyHorizontalRowHeights_(sheet, R, useMetricsRow, optDownload, optFolder, optNotes, optUrl, true);
     realMap[normCategory] = R;
   }
 
+  try { sheet.setColumnWidth(4, 240); } catch (eW) {}
   saveIndex(INDEX_CELL, realMap);
 
   writeCard(sheet, R, 4, TRACK_ROWS, dateStr, videoUrl, imageUrlForSheet,
             downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance, useMetricsRow, metricsText || "");
 }
 
-// ── 竖排写入 ─────────────────────────────────────────────────
+// ── 竖排写入（支持中途开关扩容/防残留 + 保持历史缩略图 160px 行高）──
 function writeVertical(sheet, category, dateStr, videoUrl, imageUrlForSheet,
                        downloadUrl, folderUrl, notes,
                        optDownload, optFolder, optNotes, optUrl, importance, optMetricsRow, metricsText) {
@@ -990,36 +1102,69 @@ function writeVertical(sheet, category, dateStr, videoUrl, imageUrlForSheet,
 
   var lastCol  = Math.max(sheet.getLastColumn(), 1);
   var row1vals = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
-  var foundCol = -1;
+  var catCols = [];
+  var foundIdx = -1;
   for (var i = 0; i < row1vals.length; i++) {
-    if (normalizeCategoryKey_(row1vals[i]) === normCategory) {
-      foundCol = i + 1;
-      break;
+    var normV = normalizeCategoryKey_(row1vals[i]);
+    if (normV) {
+      catCols.push(i + 1);
+      if (normV === normCategory && foundIdx === -1) {
+        foundIdx = catCols.length - 1;
+      }
     }
   }
 
   var C;
-  if (foundCol !== -1) {
-    C = foundCol;
-    sheet.getRange(2, C, 1, TRACK_COLS).insertCells(SpreadsheetApp.Dimension.ROWS);
+  if (foundIdx !== -1) {
+    C = catCols[foundIdx];
+    var nextCatCol = (foundIdx + 1 < catCols.length) ? catCols[foundIdx + 1] : -1;
+    var existingSpan = nextCatCol !== -1 ? Math.max(1, nextCatCol - C - 1) : Math.max(TRACK_COLS, lastCol - C + 1);
+
+    if (nextCatCol !== -1 && TRACK_COLS > existingSpan) {
+      var extraCols = TRACK_COLS - existingSpan;
+      sheet.insertColumnsAfter(C + existingSpan - 1, extraCols);
+      existingSpan = TRACK_COLS;
+    }
+
+    var shiftCols = Math.max(existingSpan, TRACK_COLS);
+    sheet.getRange(2, C, 1, shiftCols).insertCells(SpreadsheetApp.Dimension.ROWS);
+    if (shiftCols > TRACK_COLS) {
+      sheet.getRange(2, C + TRACK_COLS, 1, shiftCols - TRACK_COLS)
+        .clearContent()
+        .setBackground(null)
+        .setBorder(false, false, false, false, false, false);
+    }
   } else {
-    C = row1vals.some(function(v){ return String(v).trim() !== ""; }) ? lastCol + 2 : 1;
+    if (catCols.length > 0) {
+      var prevStart = catCols[catCols.length - 1];
+      C = Math.max(lastCol + 2, prevStart + TRACK_COLS + 1);
+    } else {
+      C = 1;
+    }
     sheet.getRange(1, C)
       .setNumberFormat("@")
       .setValue(String(category))
+      .setFontSize(10)
       .setFontWeight("bold");
-
-    var colOffset = 0;
-    sheet.setColumnWidth(C + colOffset, 105); colOffset++;
-    sheet.setColumnWidth(C + colOffset, 160); colOffset++;
-    if (useMetricsRow) { sheet.setColumnWidth(C + colOffset, 190); colOffset++; }
-    if (optDownload)   { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
-    if (optFolder)     { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
-    if (optNotes)      { sheet.setColumnWidth(C + colOffset, 240); colOffset++; }
-    if (optUrl)        { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
   }
 
-  sheet.setRowHeight(2, 160);
+  var colOffset = 0;
+  sheet.setColumnWidth(C + colOffset, 105); colOffset++;
+  sheet.setColumnWidth(C + colOffset, 160); colOffset++;
+  if (useMetricsRow) { sheet.setColumnWidth(C + colOffset, 190); colOffset++; }
+  if (optDownload)   { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
+  if (optFolder)     { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
+  if (optNotes)      { sheet.setColumnWidth(C + colOffset, 240); colOffset++; }
+  if (optUrl)        { sheet.setColumnWidth(C + colOffset, 110); colOffset++; }
+
+  // 保持竖排所有历史图片行（第 2 行起）均为 160px，彻底修复插入下移后旧缩略图被压扁成 21px
+  var totalDataRows = Math.max(1, sheet.getLastRow() - 1);
+  if (typeof sheet.setRowHeights === "function") {
+    sheet.setRowHeights(2, totalDataRows, 160);
+  } else {
+    for (var rr = 2; rr < 2 + totalDataRows; rr++) sheet.setRowHeight(rr, 160);
+  }
+
   writeRow(sheet, 2, C, TRACK_COLS, dateStr, videoUrl, imageUrlForSheet,
            downloadUrl, folderUrl, notes, optDownload, optFolder, optNotes, optUrl, importance, useMetricsRow, metricsText || "");
 }
@@ -1186,7 +1331,19 @@ function probeDriveFolderWithToken_(folderId, token, resourceKey) {
 //  GCP 服务账号 (Service Account JSON) 授权与受限文档处理
 // ============================================================
 
+function safeJsonParse_(text) {
+  try { return JSON.parse(String(text || "")); } catch (e) { return null; }
+}
+
 function getServiceAccountAccessToken_(sa) {
+  var cacheKey = "sa_tok_" + String(sa.client_email || "").slice(0, 80);
+  try {
+    if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
+      var cached = CacheService.getScriptCache().get(cacheKey);
+      if (cached) return cached;
+    }
+  } catch (eCache) {}
+
   var now = Math.floor(Date.now() / 1000);
   var header = { alg: "RS256", typ: "JWT" };
   var claim = {
@@ -1214,19 +1371,42 @@ function getServiceAccountAccessToken_(sa) {
     },
     muteHttpExceptions: true
   });
-  var json = JSON.parse(resp.getContentText());
+  var json = safeJsonParse_(resp.getContentText());
   if (json && json.access_token) {
+    try {
+      if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
+        CacheService.getScriptCache().put(cacheKey, json.access_token, 2900);
+      }
+    } catch (ePut) {}
     return json.access_token;
   }
-  console.error("GCP OAuth 换取 Token 失败: " + (json && json.error ? json.error : "unknown"));
+  console.error("GCP OAuth 换取 Token 失败: " + (json && json.error ? json.error : ("HTTP " + resp.getResponseCode())));
   throw new Error("GCP 服务账号授权失败");
+}
+
+function grantDrivePermissionOnce_(fileId, email, token, role) {
+  var cleanId = extractId(fileId);
+  if (!cleanId || !email || !token) return;
+  var gk = "sa_perm_" + cleanId + "_" + String(email).slice(0, 60);
+  try {
+    if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
+      if (CacheService.getScriptCache().get(gk)) return;
+    }
+  } catch (eC) {}
+  grantDrivePermission_(cleanId, email, token, role);
+  try {
+    if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
+      CacheService.getScriptCache().put(gk, "1", 21600);
+    }
+  } catch (eP) {}
 }
 
 function grantDrivePermission_(fileId, email, token, role) {
   var cleanId = extractId(fileId);
   if (!cleanId || !token) return;
   try {
-    var url = "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(cleanId) + "/permissions?supportsAllDrives=true";
+    var url = "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(cleanId) +
+      "/permissions?supportsAllDrives=true" + (email ? "&sendNotificationEmail=false" : "");
     var payload = email ? {
       role: role || "writer",
       type: "user",
@@ -1258,8 +1438,12 @@ function getOrCreateFolderWithToken_(parentId, folderName, token) {
     headers: { "Authorization": "Bearer " + token },
     muteHttpExceptions: true
   });
-  var json = JSON.parse(res.getContentText());
-  if (json.files && json.files.length > 0) {
+  var searchCode = res.getResponseCode();
+  var json = safeJsonParse_(res.getContentText());
+  if (searchCode === 401 || searchCode === 403) {
+    throw new Error("无权限访问目标受限网盘文件夹 (HTTP " + searchCode + ")");
+  }
+  if (json && json.files && json.files.length > 0) {
     return json.files[0].id;
   }
   var createUrl = "https://www.googleapis.com/drive/v3/files?supportsAllDrives=true";
@@ -1276,9 +1460,9 @@ function getOrCreateFolderWithToken_(parentId, folderName, token) {
     }),
     muteHttpExceptions: true
   });
-  var created = JSON.parse(createRes.getContentText());
+  var created = safeJsonParse_(createRes.getContentText());
   if (created && created.id) return created.id;
-  console.error("创建受限网盘文件夹失败");
+  console.error("创建受限网盘文件夹失败 (HTTP " + createRes.getResponseCode() + ")");
   throw new Error("创建受限网盘文件夹失败");
 }
 
@@ -1316,11 +1500,11 @@ function uploadFileWithToken_(folderId, decodedBytes, fileName, token) {
     payload: multipartBody,
     muteHttpExceptions: true
   });
-  var fileInfo = JSON.parse(uploadRes.getContentText());
+  var fileInfo = safeJsonParse_(uploadRes.getContentText());
   if (fileInfo && fileInfo.id) {
     grantDrivePermission_(fileInfo.id, "", token, "reader");
     return fileInfo.id;
   }
-  console.error("上传图片至受限网盘失败");
+  console.error("上传图片至受限网盘失败 (HTTP " + uploadRes.getResponseCode() + ")");
   throw new Error("上传图片至受限网盘失败");
 }

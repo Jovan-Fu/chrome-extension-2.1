@@ -1,5 +1,5 @@
 /**
- * 智能截图助手 Pro v2.3 — Cloudflare Workers Groq 安全反向代理模板
+ * 智能截图助手 Pro v2.4 — Cloudflare Workers Groq 安全反向代理模板
  *
  * 用途：在全局 VPN（如 NordVPN 等无网址分流的桌面 VPN）环境下，
  *       将 Groq API 请求安全转发至 https://api.groq.com，避免共享 VPN IP 触发 403 Access denied。
@@ -19,6 +19,8 @@ const ALLOWED_ROUTES = new Map([
   ["/openai/v1/audio/transcriptions", "POST"],
   ["/openai/v1/audio/translations", "POST"]
 ]);
+
+const MAX_BODY_BYTES = 26 * 1024 * 1024;
 
 const ALLOWED_RESPONSE_HEADERS = [
   "content-type",
@@ -43,7 +45,7 @@ function buildCorsHeaders(request, env) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Proxy-Token",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, X-Proxy-Token",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
@@ -87,12 +89,13 @@ export default {
     }
 
     const incomingUrl = new URL(request.url);
-    const normalizedPath = incomingUrl.pathname.replace(/\/+$/, "");
+    const rawPath = incomingUrl.pathname.replace(/\/+$/, "");
+    const normalizedPath = rawPath.startsWith("/v1/") ? ("/openai" + rawPath) : rawPath;
 
     // 健康检查页（需先通过 PROXY_TOKEN 鉴权）
     if (request.method === "GET" && (normalizedPath === "" || normalizedPath === "/health")) {
       return new Response(
-        JSON.stringify({ ok: true, service: "groq-worker-proxy", version: "2.3" }),
+        JSON.stringify({ ok: true, service: "groq-worker-proxy", version: "2.4" }),
         { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" } }
       );
     }
@@ -106,13 +109,20 @@ export default {
       return jsonError(405, "HTTP method not allowed for this path", corsHeaders);
     }
 
+    const auth = request.headers.get("Authorization");
+    if (!auth) {
+      return jsonError(401, "Missing Authorization header", corsHeaders);
+    }
+    const contentLen = parseInt(request.headers.get("Content-Length") || "0", 10);
+    if (Number.isFinite(contentLen) && contentLen > MAX_BODY_BYTES) {
+      return jsonError(413, "Request payload exceeds 26MB limit", corsHeaders);
+    }
+
     const targetUrl = "https://api.groq.com" + normalizedPath;
 
     const forwardHeaders = new Headers();
     forwardHeaders.set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-
-    const auth = request.headers.get("Authorization");
-    if (auth) forwardHeaders.set("Authorization", auth);
+    forwardHeaders.set("Authorization", auth);
 
     const contentType = request.headers.get("Content-Type");
     if (contentType) forwardHeaders.set("Content-Type", contentType);
@@ -121,15 +131,20 @@ export default {
     if (accept) forwardHeaders.set("Accept", accept);
 
     try {
-      const upstreamResp = await fetch(targetUrl, {
+      const fetchInit = {
         method: expectedMethod,
         headers: forwardHeaders,
         body: expectedMethod === "GET" ? undefined : request.body,
         redirect: "manual"
-      });
+      };
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        fetchInit.signal = AbortSignal.timeout(45000);
+      }
+      const upstreamResp = await fetch(targetUrl, fetchInit);
 
-      // 拒绝上游重定向，防止 Authorization 异常转发或代理跳转链
+      // 拒绝上游重定向，防止 Authorization 异常转发或代理跳转链，并释放响应流
       if (upstreamResp.status >= 300 && upstreamResp.status < 400) {
+        try { upstreamResp.body && upstreamResp.body.cancel(); } catch (e) {}
         return jsonError(502, "Unexpected upstream redirect rejected", corsHeaders);
       }
 
@@ -146,7 +161,8 @@ export default {
         headers: respHeaders
       });
     } catch (err) {
-      return jsonError(502, "Upstream Groq fetch failed", corsHeaders);
+      const isTimeout = err && (err.name === "TimeoutError" || err.name === "AbortError");
+      return jsonError(isTimeout ? 504 : 502, isTimeout ? "Upstream Groq request timed out" : "Upstream Groq fetch failed", corsHeaders);
     }
   }
 };

@@ -2,22 +2,57 @@
 //  智能截图助手 Pro v2.4 — Popup 设置面板逻辑
 // ============================================================
 
-const ALLOWED_ROUTE_MODES        = ["auto", "gas", "custom", "direct"];
-const ALLOWED_SIMPLE_ROUTE_MODES = ["auto", "gas", "direct"];
-const ALLOWED_SPEECH_PROVIDERS   = ["auto", "gemini", "groq"];
+const ALLOWED_ROUTE_MODES         = ["auto", "gas", "custom", "direct"];
+const ALLOWED_SIMPLE_ROUTE_MODES  = ["auto", "gas", "direct"];
+const ALLOWED_SPEECH_PROVIDERS    = ["auto", "gemini", "groq"];
 const ALLOWED_TRANSLATE_PROVIDERS = ["auto", "gemini", "nvidia", "groq", "google"];
-const ALLOWED_NVIDIA_MODELS      = [
-  "meta/llama-3.3-70b-instruct",
-  "qwen/qwen2.5-72b-instruct",
-  "deepseek-ai/deepseek-v3.2",
-  "google/gemma-3-27b-it",
-  "mistralai/mistral-large-2-instruct"
+const ALLOWED_NVIDIA_MODELS       = [
+  "meta/llama-4-scout-17b-16e-instruct",
+  "nvidia/nemotron-3.5-lightning-30b-a3b",
+  "nvidia/nemotron-3-ultra-550b-a55b",
+  "google/gemma-4-31b-it",
+  "mistralai/mistral-large-3-675b-instruct-2512",
+  "meta/llama-3.3-70b-instruct"
 ];
-const ALLOWED_LAYOUT_MODES       = ["horizontal", "vertical"];
-const ALLOWED_DURATIONS          = [0, 30, 60, 120, 300, 600, 900];
-const ALLOWED_SPEEDS             = [1, 1.5, 2, 3];
-const ALLOWED_SPEECH_MODELS      = ["whisper-large-v3", "whisper-large-v3-turbo"];
-const DEFAULT_UPDATE_REPO        = "Jovan-Fu/chrome-extension-2.1";
+const DEFAULT_NVIDIA_MODEL        = "meta/llama-4-scout-17b-16e-instruct";
+const ALLOWED_LAYOUT_MODES        = ["horizontal", "vertical"];
+const ALLOWED_DURATIONS           = [0, 30, 60, 120, 300, 600, 900];
+const ALLOWED_SPEEDS              = [1, 1.5, 2, 3];
+const ALLOWED_SPEECH_MODELS       = ["whisper-large-v3-turbo", "whisper-large-v3"];
+const DEFAULT_SPEECH_MODEL        = "whisper-large-v3-turbo";
+const DEFAULT_CATEGORIES          = ["默认", "灵感素材", "竞品分析", "视频剪辑"];
+const DEFAULT_UPDATE_REPO         = "Jovan-Fu/chrome-extension-2.1";
+const MAX_KEY_POOL_SIZE           = 50;
+
+function isRetiredGeminiModel(modelId) {
+  return /^gemini-(?:1(?:\.\d+)?|2(?:\.\d+)?)(?:-|$)|^gemini-3\.1-flash-lite-preview$/i.test(String(modelId || "").trim());
+}
+
+function isValidGeminiModelId(modelId) {
+  const s = String(modelId || "").trim();
+  return s === "auto" || /^gemini-[0-9A-Za-z._-]{2,72}$/.test(s);
+}
+
+let _sharedStatusTimer = null;
+function showStatusGlobal(text, color = "#137333") {
+  const el = document.getElementById("status-msg");
+  if (!el) return;
+  if (_sharedStatusTimer) clearTimeout(_sharedStatusTimer);
+  el.textContent = text;
+  el.style.color = color;
+  _sharedStatusTimer = setTimeout(() => {
+    if (el.textContent === text) el.textContent = "";
+    _sharedStatusTimer = null;
+  }, 3000);
+}
+
+function debounceFn(fn, waitMs) {
+  let t = null;
+  return function(...args) {
+    if (t) clearTimeout(t);
+    t = setTimeout(() => { t = null; fn.apply(this, args); }, waitMs);
+  };
+}
 
 function copyTextSafe(text) {
   if (!navigator.clipboard || !navigator.clipboard.writeText) {
@@ -108,6 +143,7 @@ function validateCustomBaseUrlStrict(rawUrl) {
     ok: true,
     value: (parsed.origin + parsed.pathname).replace(/\/+$/, ""),
     origin: parsed.origin,
+    permPattern: `${parsed.protocol}//${parsed.hostname}/*`,
     hostname: parsed.hostname.toLowerCase()
   };
 }
@@ -145,7 +181,7 @@ function detectApiKeyType(rawToken) {
 
   if (/^AIza[0-9A-Za-z_-]{20,}$/.test(k) || /^AQ\.[0-9A-Za-z._-]{20,}$/.test(k)) return { type: "gemini", key: k };
   if (/^nvapi-[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "nvidia", key: k };
-  if (/^gsk_[0-9A-Za-z0-9_-]{20,}$/.test(k)) return { type: "groq", key: k };
+  if (/^gsk_[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "groq", key: k };
   if (/^helloworld$/i.test(k) || /^K\d{10,20}$/.test(k) || /^OCRS[0-9A-Za-z]{8,24}$/i.test(k) || /^[0-9a-f]{10,16}$/i.test(k)) {
     return { type: "ocr", key: k };
   }
@@ -153,7 +189,12 @@ function detectApiKeyType(rawToken) {
 }
 
 function parseBatchKeysFromText(rawText) {
-  const tokens = String(rawText || "").split(/[\r\n,;，；\s]+/).filter(Boolean);
+  // 预先合并带空格的标签前缀（如 "ocr: mykey123" / "Vertex: AQ...."），避免空格拆断
+  const normalized = String(rawText || "").replace(
+    /\b(ocr|google|gemini|vertex|vertex[_-]?ai|nvidia|nim|groq|api[_-]?key|key)\s*([:=])\s+/gi,
+    "$1$2"
+  );
+  const tokens = normalized.split(/[\r\n,;，；\s]+/).filter(Boolean);
   const valid = [];
   const unknown = [];
   const seen = new Set();
@@ -164,7 +205,7 @@ function parseBatchKeysFromText(rawText) {
         seen.add(d.key);
         valid.push(d);
       }
-    } else if (tok.length >= 6 && !/^(?:google|gemini|nvidia|nim|groq|ocr|key|api|https?:)/i.test(tok)) {
+    } else if (tok.length >= 6 && !/^(?:google|gemini|vertex|vertex[_-]?ai|nvidia|nim|groq|ocr|key|api|https?:)/i.test(tok)) {
       unknown.push(tok);
     }
   }
@@ -372,15 +413,15 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function showStatus(text, color = "#137333") {
-    statusMsg.textContent = text;
-    statusMsg.style.color = color;
-    setTimeout(() => { if (statusMsg.textContent === text) statusMsg.textContent = ""; }, 2600);
+    showStatusGlobal(text, color);
   }
 
   function renderServiceAccount(sa) {
     if (sa && (sa.client_email || sa.client_id)) {
       saEmptyView.style.display = "none";
       saActiveView.style.display = "block";
+      if (saPasteContainer) saPasteContainer.style.display = "none";
+      if (saPasteArea) saPasteArea.value = "";
       saEmailText.textContent = sa.client_email || sa.client_id;
       saStatusBadge.textContent = "已配置";
       saStatusBadge.style.background = "#e6f4ea";
@@ -419,6 +460,8 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     chrome.storage.local.set({ serviceAccount: parsed }, () => {
+      if (saPasteArea) saPasteArea.value = "";
+      if (saPasteContainer) saPasteContainer.style.display = "none";
       renderServiceAccount(parsed);
       showStatus("✅ 服务账号已绑定，请复制邮箱并在受限表格/网盘添加为编辑器");
     });
@@ -428,6 +471,11 @@ document.addEventListener("DOMContentLoaded", () => {
     saFileInput.addEventListener("change", (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
+      if (file.size > 256 * 1024) {
+        showStatus("❌ 文件体积过大（>256KB），请选择正确的 GCP 服务账号 JSON 文件", "#d93025");
+        saFileInput.value = "";
+        return;
+      }
       const reader = new FileReader();
       reader.onload = (evt) => {
         handleSaveSAJson(evt.target.result);
@@ -482,9 +530,19 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Tab 切换
+  // 导出快照状态（防止取消勾选敏感项后仍误复制旧的明文快照）
+  let lastExportFlags = null;
+  function invalidateExportSnapshot() {
+    if (exportArea) exportArea.value = "";
+    lastExportFlags = null;
+  }
+  if (exportIncludeKeys) exportIncludeKeys.addEventListener("change", invalidateExportSnapshot);
+  if (exportIncludeSa)   exportIncludeSa.addEventListener("change", invalidateExportSnapshot);
+
+  // Tab 切换（离开导出页时清空可能含明文 Key 的导出预览框）
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (btn.dataset.tab !== "export") invalidateExportSnapshot();
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
@@ -512,7 +570,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!sttCacheInfo) return;
     chrome.storage.local.get(null, (all) => {
       const count = Object.keys(all || {}).filter((k) => k.startsWith("stt_")).length;
-      sttCacheInfo.textContent = `🧹 本地台词缓存：${count} 条（最多 50 条 / 7 天过期）`;
+      sttCacheInfo.textContent = `🧹 本地台词缓存：${count} 条（最多 30 条 / 7 天过期）`;
     });
   }
 
@@ -577,7 +635,7 @@ document.addEventListener("DOMContentLoaded", () => {
       durationSelect.value = [...durationSelect.options].some((o) => o.value === savedDur) ? savedDur : "0";
     }
     if (modelSelect) {
-      const savedModel = ALLOWED_SPEECH_MODELS.includes(data.speechModel) ? data.speechModel : "whisper-large-v3";
+      const savedModel = ALLOWED_SPEECH_MODELS.includes(data.speechModel) ? data.speechModel : DEFAULT_SPEECH_MODEL;
       modelSelect.value = savedModel;
     }
     if (speedSelect) {
@@ -586,27 +644,38 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     setLayout(data.layoutMode || "horizontal", false);
-    renderCategories(data.categories || ["默认", "灵感素材", "竞品分析", "视频剪辑"]);
+    renderCategories((Array.isArray(data.categories) && data.categories.length > 0) ? data.categories : DEFAULT_CATEGORIES.slice());
     renderServiceAccount(data.serviceAccount);
     refreshSpeechCacheStats();
   });
 
-  // 实时保存（含 URL 校验）
-  gasInput.addEventListener("input", (e) => {
-    const check = validateGasUrlStrict(e.target.value);
+  // 实时保存（含防抖与 URL 校验）
+  const saveGasUrlDebounced = debounceFn((val) => {
+    const check = validateGasUrlStrict(val);
     if (!check.ok) {
       showStatus("⚠️ " + check.error, "#d93025");
       return;
     }
     chrome.storage.local.set({ gasUrl: check.value }, () => showStatus("⚡ GAS 链接已保存"));
-  });
+  }, 260);
+  gasInput.addEventListener("input", (e) => saveGasUrlDebounced(e.target.value));
 
-  sheetInput.addEventListener("input",     (e) => chrome.storage.local.set({ sheetId: e.target.value.trim() }, () => showStatus("⚡ 已保存")));
-  sheetNameInput.addEventListener("input", (e) => chrome.storage.local.set({ sheetName: e.target.value.trim().slice(0, 100) }, () => showStatus("⚡ 已保存")));
-  folderInput.addEventListener("input",    (e) => chrome.storage.local.set({ folderId: e.target.value.trim() }, () => showStatus("⚡ 已保存")));
+  const saveSheetIdDebounced   = debounceFn((v) => chrome.storage.local.set({ sheetId: v.trim() }, () => showStatus("⚡ 已保存")), 240);
+  const saveSheetNameDebounced = debounceFn((v) => chrome.storage.local.set({ sheetName: v.trim().slice(0, 100) }, () => showStatus("⚡ 已保存")), 240);
+  const saveFolderIdDebounced  = debounceFn((v) => chrome.storage.local.set({ folderId: v.trim() }, () => showStatus("⚡ 已保存")), 240);
+  sheetInput.addEventListener("input",     (e) => saveSheetIdDebounced(e.target.value));
+  sheetNameInput.addEventListener("input", (e) => saveSheetNameDebounced(e.target.value));
+  folderInput.addEventListener("input",    (e) => saveFolderIdDebounced(e.target.value));
   if (optAutoUpdate) {
     optAutoUpdate.addEventListener("change", (e) => {
-      chrome.storage.local.set({ optAutoCheckUpdate: e.target.checked }, () => showStatus("⚡ 自动更新设置已保存"));
+      const enabled = e.target.checked;
+      chrome.storage.local.set({ optAutoCheckUpdate: enabled }, () => {
+        if (!enabled) {
+          if (updateBanner) updateBanner.style.display = "none";
+          chrome.runtime.sendMessage({ action: "dismissUpdateVersion", version: latestUpdateMeta?.latestVersion || "" });
+        }
+        showStatus("⚡ 自动更新设置已保存");
+      });
     });
   }
   if (updateRepoInput) {
@@ -627,7 +696,12 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       updateRepoInput.value = normalized;
-      chrome.storage.local.set({ updateRepo: normalized }, () => showStatus("⚡ 更新仓库已保存：" + normalized));
+      chrome.storage.local.set({ updateRepo: normalized }, () => {
+        renderUpdateStatusUI(null, "");
+        if (updateCheckInfo) updateCheckInfo.textContent = `已切换监测仓库 ${normalized}，点「立即检查」获取最新版本`;
+        chrome.runtime.sendMessage({ action: "dismissUpdateVersion", version: "" });
+        showStatus("⚡ 更新仓库已保存：" + normalized);
+      });
     });
   }
   if (checkUpdateBtn) {
@@ -700,7 +774,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   if (modelSelect) {
     modelSelect.addEventListener("change", (e) => {
-      const safe = ALLOWED_SPEECH_MODELS.includes(e.target.value) ? e.target.value : "whisper-large-v3";
+      const safe = ALLOWED_SPEECH_MODELS.includes(e.target.value) ? e.target.value : DEFAULT_SPEECH_MODEL;
       chrome.storage.local.set({ speechModel: safe }, () => showStatus("⚡ 识别模型已保存"));
     });
   }
@@ -744,7 +818,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const val = newCatInput.value.trim().slice(0, 60);
     if (!val) return;
     chrome.storage.local.get(["categories"], (data) => {
-      const list = Array.isArray(data.categories) ? data.categories.slice() : ["默认", "灵感素材", "竞品分析", "视频剪辑"];
+      const list = (Array.isArray(data.categories) && data.categories.length > 0) ? data.categories.slice() : DEFAULT_CATEGORIES.slice();
       if (list.length >= 50) {
         showStatus("⚠️ 分类数量已达 50 个上限", "#d93025");
         return;
@@ -764,7 +838,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function removeCategory(index) {
     chrome.storage.local.get(["categories"], (data) => {
-      const list = Array.isArray(data.categories) ? data.categories.slice() : [];
+      const list = (Array.isArray(data.categories) && data.categories.length > 0) ? data.categories.slice() : DEFAULT_CATEGORIES.slice();
+      if (index < 0 || index >= list.length) return;
       list.splice(index, 1);
       chrome.storage.local.set({ categories: list }, () => {
         renderCategories(list);
@@ -800,7 +875,7 @@ document.addEventListener("DOMContentLoaded", () => {
         sheetId:             data.sheetId     || "",
         sheetName:           data.sheetName   || "",
         folderId:            data.folderId    || "",
-        categories:          data.categories  || ["默认", "灵感素材", "竞品分析", "视频剪辑"],
+        categories:          (Array.isArray(data.categories) && data.categories.length > 0) ? data.categories : DEFAULT_CATEGORIES.slice(),
         layoutMode:          ALLOWED_LAYOUT_MODES.includes(data.layoutMode) ? data.layoutMode : "horizontal",
         optDownload:         data.optDownload !== false,
         optFolder:           data.optFolder   !== false,
@@ -815,14 +890,14 @@ document.addEventListener("DOMContentLoaded", () => {
         optAutoCheckUpdate:  data.optAutoCheckUpdate !== false,
         updateRepo:          resolveConfiguredUpdateRepoPopup(data.updateRepo),
         speechDuration:      ALLOWED_DURATIONS.includes(data.speechDuration) ? data.speechDuration : 0,
-        speechModel:         ALLOWED_SPEECH_MODELS.includes(data.speechModel) ? data.speechModel : "whisper-large-v3",
+        speechModel:         ALLOWED_SPEECH_MODELS.includes(data.speechModel) ? data.speechModel : DEFAULT_SPEECH_MODEL,
         speechSpeed:         ALLOWED_SPEEDS.includes(data.speechSpeed) ? data.speechSpeed : 2,
         speechProvider:      ALLOWED_SPEECH_PROVIDERS.includes(data.speechProvider) ? data.speechProvider : "auto",
         translateProvider:   ALLOWED_TRANSLATE_PROVIDERS.includes(data.translateProvider) ? data.translateProvider : "auto",
-        geminiModel:         (typeof data.geminiModel === "string" && /^[a-zA-Z0-9._-]{2,80}$/.test(data.geminiModel)) ? data.geminiModel : "auto",
+        geminiModel:         (isValidGeminiModelId(data.geminiModel) && !isRetiredGeminiModel(data.geminiModel)) ? data.geminiModel : "auto",
         geminiRouteMode:     ALLOWED_SIMPLE_ROUTE_MODES.includes(data.geminiRouteMode) ? data.geminiRouteMode : "auto",
         optGeminiOcrFallback: data.optGeminiOcrFallback !== false,
-        nvidiaModel:         ALLOWED_NVIDIA_MODELS.includes(data.nvidiaModel) ? data.nvidiaModel : "meta/llama-3.3-70b-instruct",
+        nvidiaModel:         ALLOWED_NVIDIA_MODELS.includes(data.nvidiaModel) ? data.nvidiaModel : DEFAULT_NVIDIA_MODEL,
         nvidiaRouteMode:     ALLOWED_SIMPLE_ROUTE_MODES.includes(data.nvidiaRouteMode) ? data.nvidiaRouteMode : "auto",
         groqRouteMode:       ALLOWED_ROUTE_MODES.includes(data.groqRouteMode) ? data.groqRouteMode : "auto",
         groqBaseUrl:         data.groqBaseUrl || ""
@@ -846,6 +921,7 @@ document.addEventListener("DOMContentLoaded", () => {
         extras.push("含 GCP 服务账号");
       }
       exportArea.value = JSON.stringify(config, null, 2);
+      lastExportFlags = { wantKeys, wantSa };
       showStatus(extras.length ? `✅ 配置已生成（${extras.join("、")}）` : "✅ 配置已生成（不含个人 API Key）");
       if (typeof onDone === "function") onDone();
     });
@@ -856,6 +932,8 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   copyConfigBtn.addEventListener("click", () => {
+    const curWantKeys = Boolean(exportIncludeKeys && exportIncludeKeys.checked);
+    const curWantSa   = Boolean(exportIncludeSa && exportIncludeSa.checked);
     function doCopy() {
       if (!exportArea.value) return;
       copyTextSafe(exportArea.value).then(() => {
@@ -864,7 +942,13 @@ document.addEventListener("DOMContentLoaded", () => {
         setTimeout(() => { copyConfigBtn.textContent = "⚡ 复制配置"; }, 1500);
       }).catch(() => showStatus("❌ 复制失败，请手动复制", "#d93025"));
     }
-    if (!exportArea.value) {
+    const snapshotFresh = Boolean(
+      exportArea.value &&
+      lastExportFlags &&
+      lastExportFlags.wantKeys === curWantKeys &&
+      lastExportFlags.wantSa === curWantSa
+    );
+    if (!snapshotFresh) {
       generateExportConfig(doCopy);
     } else {
       doCopy();
@@ -898,7 +982,7 @@ document.addEventListener("DOMContentLoaded", () => {
       toSave.gasUrl = checkGas.value;
     }
 
-    if (typeof config.groqBaseUrl === "string") {
+    if (typeof config.groqBaseUrl === "string" && config.groqBaseUrl.trim()) {
       const checkBase = validateCustomBaseUrlStrict(config.groqBaseUrl);
       if (!checkBase.ok) {
         showStatus("❌ 导入已拒绝：" + checkBase.error, "#d93025");
@@ -966,12 +1050,12 @@ document.addEventListener("DOMContentLoaded", () => {
     if (typeof config.translateProvider === "string" && ALLOWED_TRANSLATE_PROVIDERS.includes(config.translateProvider)) {
       toSave.translateProvider = config.translateProvider;
     }
-    if (typeof config.geminiModel === "string" && (config.geminiModel === "auto" || /^[a-zA-Z0-9._-]{2,80}$/.test(config.geminiModel))) {
-      if (/^gemini-(?:1(?:\.\d+)?|2\.0)(?:-|$)/i.test(config.geminiModel)) {
+    if (typeof config.geminiModel === "string" && isValidGeminiModelId(config.geminiModel)) {
+      if (isRetiredGeminiModel(config.geminiModel)) {
         toSave.geminiModel = "auto";
-        warnings.push("旧版已下架 Gemini 模型已自动升级为极速 Flash-Lite");
+        warnings.push("已下架旧代 Gemini 模型已自动升级为极速自动挡");
       } else {
-        toSave.geminiModel = config.geminiModel;
+        toSave.geminiModel = config.geminiModel.trim();
       }
     }
     if (typeof config.geminiRouteMode === "string" && ALLOWED_SIMPLE_ROUTE_MODES.includes(config.geminiRouteMode)) {
@@ -980,8 +1064,13 @@ document.addEventListener("DOMContentLoaded", () => {
     if (typeof config.optGeminiOcrFallback === "boolean") {
       toSave.optGeminiOcrFallback = config.optGeminiOcrFallback;
     }
-    if (typeof config.nvidiaModel === "string" && ALLOWED_NVIDIA_MODELS.includes(config.nvidiaModel)) {
-      toSave.nvidiaModel = config.nvidiaModel;
+    if (typeof config.nvidiaModel === "string" && config.nvidiaModel.trim()) {
+      if (ALLOWED_NVIDIA_MODELS.includes(config.nvidiaModel.trim())) {
+        toSave.nvidiaModel = config.nvidiaModel.trim();
+      } else {
+        toSave.nvidiaModel = DEFAULT_NVIDIA_MODEL;
+        warnings.push("旧版 NVIDIA 模型已升级为 Llama 4 Scout");
+      }
     }
     if (typeof config.nvidiaRouteMode === "string" && ALLOWED_SIMPLE_ROUTE_MODES.includes(config.nvidiaRouteMode)) {
       toSave.nvidiaRouteMode = config.nvidiaRouteMode;
@@ -990,10 +1079,11 @@ document.addEventListener("DOMContentLoaded", () => {
       toSave.groqRouteMode = config.groqRouteMode;
     }
 
-    // 支持导入团队同步的 GCP 服务账号 JSON（严格校验格式）
+    // 支持导入团队同步的 GCP 服务账号 JSON（严格校验格式，覆盖已有账号前二次确认）
+    let pendingServiceAccount = null;
     if (config.serviceAccount !== undefined) {
       if (isValidServiceAccountObj(config.serviceAccount)) {
-        toSave.serviceAccount = config.serviceAccount;
+        pendingServiceAccount = config.serviceAccount;
       } else {
         warnings.push("已跳过格式无效的 GCP 服务账号");
       }
@@ -1105,10 +1195,17 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (toSave.groqBaseUrl !== undefined) {
         const baseEl = document.getElementById("groq-base-url");
-        if (baseEl) {
-          baseEl.value = toSave.groqBaseUrl;
-          baseEl.dispatchEvent(new Event("change"));
+        if (baseEl) baseEl.value = toSave.groqBaseUrl;
+      }
+      window.dispatchEvent(new CustomEvent("fbs-groq-ui-sync"));
+      if (toSave.updateRepo !== undefined) {
+        renderUpdateStatusUI(null, "");
+        if (updateCheckInfo) {
+          updateCheckInfo.textContent = toSave.updateRepo
+            ? `已导入监测仓库 ${toSave.updateRepo}，点「立即检查」获取最新版本`
+            : "已清空更新仓库（当前不自动检查插件版本）";
         }
+        chrome.runtime.sendMessage({ action: "dismissUpdateVersion", version: "" });
       }
       if (toSave.serviceAccount !== undefined) renderServiceAccount(toSave.serviceAccount);
       if (Array.isArray(toSave.aiKeyPool)) {
@@ -1119,8 +1216,28 @@ document.addEventListener("DOMContentLoaded", () => {
       showStatus("✅ 配置导入成功！请刷新目标网页生效" + suffix);
     });
 
-    if (importedPool.length > 0 || pendingImportRepo !== null) {
-      chrome.storage.local.get(["aiKeyPool", "updateRepo"], (cur) => {
+    if (Object.keys(toSave).length === 0 && importedPool.length === 0 && pendingImportRepo === null && !pendingServiceAccount) {
+      showStatus("⚠️ 未在 JSON 中检测到任何有效配置字段，请检查粘贴内容", "#d93025");
+      return;
+    }
+
+    if (importedPool.length > 0 || pendingImportRepo !== null || pendingServiceAccount) {
+      chrome.storage.local.get(["aiKeyPool", "updateRepo", "serviceAccount"], (cur) => {
+        if (pendingServiceAccount) {
+          const curSa = cur.serviceAccount;
+          if (curSa && curSa.client_email && curSa.client_email !== pendingServiceAccount.client_email) {
+            const okSa = confirm(
+              `⚠️ 本地已绑定 GCP 服务账号：\n  ${curSa.client_email}\n\n导入配置包含新的服务账号：\n  ${pendingServiceAccount.client_email}\n\n是否覆盖替换本地服务账号？`
+            );
+            if (okSa) {
+              toSave.serviceAccount = pendingServiceAccount;
+            } else {
+              warnings.push("已保留本地原有 GCP 服务账号");
+            }
+          } else {
+            toSave.serviceAccount = pendingServiceAccount;
+          }
+        }
         if (pendingImportRepo !== null) {
           const curEffectiveRepo = resolveConfiguredUpdateRepoPopup(cur.updateRepo);
           const normPendingLower = pendingImportRepo.toLowerCase();
@@ -1152,7 +1269,7 @@ document.addEventListener("DOMContentLoaded", () => {
               const merged = existingPool.slice();
               let added = 0;
               for (const item of importedPool) {
-                if (!seen.has(item.key) && merged.length < 50) {
+                if (!seen.has(item.key) && merged.length < MAX_KEY_POOL_SIZE) {
                   seen.add(item.key);
                   merged.push(item);
                   added++;
@@ -1218,13 +1335,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   function showStatus(text, color = "#137333") {
-    statusMsg.textContent = text;
-    statusMsg.style.color = color;
-    setTimeout(() => { if (statusMsg.textContent === text) statusMsg.textContent = ""; }, 2800);
-  }
-
-  function isRetiredGeminiModel(modelId) {
-    return /^gemini-(?:1(?:\.\d+)?|2\.0)(?:-|$)/i.test(String(modelId || "").trim());
+    showStatusGlobal(text, color);
   }
 
   function ensureGeminiModelOption(modelId, labelSuffix) {
@@ -1329,10 +1440,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const existingSet = new Set(currentPool.map((x) => x.key));
     const merged = currentPool.slice();
     let addedCount = 0;
+    let droppedForCap = 0;
     const addedByType = { gemini: 0, nvidia: 0, groq: 0, ocr: 0 };
 
     for (const item of valid) {
       if (!existingSet.has(item.key)) {
+        if (merged.length >= MAX_KEY_POOL_SIZE) {
+          droppedForCap++;
+          continue;
+        }
         existingSet.add(item.key);
         merged.push({ type: item.type, key: item.key, status: "idle", note: "已识别加入" });
         addedCount++;
@@ -1341,8 +1457,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (addedCount === 0) {
-      showStatus("ℹ️ 这些 Key 已经在池子里了，未重复添加", "#1877f2");
-      keyPoolInput.value = "";
+      showStatus(
+        droppedForCap > 0
+          ? `⚠️ Key 池已达 ${MAX_KEY_POOL_SIZE} 个上限，请先移除无用 Key`
+          : "ℹ️ 这些 Key 已经在池子里了，未重复添加",
+        droppedForCap > 0 ? "#d93025" : "#1877f2"
+      );
+      if (droppedForCap === 0) keyPoolInput.value = "";
       return;
     }
 
@@ -1354,7 +1475,10 @@ document.addEventListener("DOMContentLoaded", () => {
         .filter(([, n]) => n > 0)
         .map(([t, n]) => `${t.toUpperCase()}×${n}`)
         .join("、");
-      const warnSuffix = unknown.length ? `（跳过 ${unknown.length} 段未识别文本）` : "";
+      const warnParts = [];
+      if (unknown.length) warnParts.push(`跳过 ${unknown.length} 段未识别文本`);
+      if (droppedForCap)  warnParts.push(`超出 ${MAX_KEY_POOL_SIZE} 上限忽略 ${droppedForCap} 个`);
+      const warnSuffix = warnParts.length ? `（${warnParts.join("，")}）` : "";
       showStatus(`✅ 已自动识别并加入 ${addedCount} 个 Key：${summary}${warnSuffix}`);
     });
   }
@@ -1379,13 +1503,22 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   if (testPoolBtn) {
+    const setPoolActionsDisabled = (disabled) => {
+      testPoolBtn.disabled = disabled;
+      if (addPoolKeysBtn) addPoolKeysBtn.disabled = disabled;
+      if (clearPoolBtn)   clearPoolBtn.disabled   = disabled;
+      if (keyPoolList) {
+        keyPoolList.querySelectorAll(".pool-del").forEach((b) => { b.disabled = disabled; });
+      }
+    };
+
     testPoolBtn.addEventListener("click", () => {
       if (currentPool.length === 0) {
         showStatus("⚠️ 池子还是空的，请先粘入 Key 再体检", "#d93025");
         return;
       }
-      testPoolBtn.disabled = true;
-      testPoolBtn.textContent = "⏳ 体检中...";
+      setPoolActionsDisabled(true);
+      testPoolBtn.textContent = "⏳ 并发体检中...";
 
       const gasUrlEl = document.getElementById("gas-url");
       chrome.runtime.sendMessage({
@@ -1393,7 +1526,7 @@ document.addEventListener("DOMContentLoaded", () => {
         pool: currentPool.map((x) => ({ type: x.type, key: x.key })),
         gasUrl: gasUrlEl ? gasUrlEl.value.trim() : undefined
       }, (res) => {
-        testPoolBtn.disabled = false;
+        setPoolActionsDisabled(false);
         testPoolBtn.textContent = "⚡ 一键体检";
 
         if (chrome.runtime.lastError || !res || !Array.isArray(res.results)) {
@@ -1403,12 +1536,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const resultMap = new Map(res.results.map((r) => [r.key, r]));
         let okCnt = 0;
+        let richestModels = Array.isArray(res.geminiModels) ? res.geminiModels : [];
         const updated = currentPool.map((item) => {
           const r = resultMap.get(item.key);
           if (!r) return item;
           if (r.ok) okCnt++;
-          if (Array.isArray(r.models) && r.models.length > 0) {
-            applyLiveGeminiModelsUI(r.models, Date.now());
+          if (Array.isArray(r.models) && r.models.length > richestModels.length) {
+            richestModels = r.models;
           }
           return {
             ...item,
@@ -1418,6 +1552,10 @@ document.addEventListener("DOMContentLoaded", () => {
               : `❌ ${r.detail}`
           };
         });
+
+        if (richestModels.length > 0) {
+          applyLiveGeminiModelsUI(richestModels, Date.now());
+        }
 
         const patch = buildKeyPoolStoragePatch(updated);
         chrome.storage.local.set(patch, () => {
@@ -1435,6 +1573,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.addEventListener("fbs-keypool-updated", (e) => {
     if (Array.isArray(e.detail)) renderKeyPool(e.detail);
+  });
+  window.addEventListener("fbs-groq-ui-sync", () => {
+    updateCustomFieldsVisibility();
   });
 
   function renderOcrStats(used, limit, monthKey) {
@@ -1455,21 +1596,21 @@ document.addEventListener("DOMContentLoaded", () => {
   function refreshCustomOriginPermissionUI() {
     if (!customPermRow || !grantCustomPermBtn) return;
     const check = validateCustomBaseUrlStrict(groqBaseUrlInput.value);
-    if (!check.ok || !check.origin || isBuiltinGroqHost(check.hostname)) {
+    if (!check.ok || !check.permPattern || isBuiltinGroqHost(check.hostname)) {
       customPermRow.style.display = "none";
       return;
     }
-    const pattern = check.origin + "/*";
+    const pattern = check.permPattern;
     if (!chrome.permissions || !chrome.permissions.contains) {
       customPermRow.style.display = "none";
       return;
     }
     chrome.permissions.contains({ origins: [pattern] }, (granted) => {
-      if (granted) {
-        customPermRow.style.display = "none";
-      } else {
+      if (chrome.runtime.lastError || !granted) {
         customPermRow.style.display = "block";
         grantCustomPermBtn.textContent = `🔓 授权自定义域名访问：${check.origin}`;
+      } else {
+        customPermRow.style.display = "none";
       }
     });
   }
@@ -1495,17 +1636,31 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function applyLiveGeminiModelsUI(models, updatedAt) {
-    if (Array.isArray(models) && models.length > 0) {
-      models.slice(0, 12).reverse().forEach((m) => {
-        const tag = String(m).toLowerCase().includes("lite") ? "自动同步 · MINIMAL" : "自动同步 · LOW";
-        ensureGeminiModelOption(m, tag);
-      });
+    const cleanModels = Array.isArray(models)
+      ? models.filter((m) => typeof m === "string" && m.trim() && !isRetiredGeminiModel(m)).slice(0, 12)
+      : [];
+    if (geminiModelSelect && cleanModels.length > 0) {
+      const prevVal = geminiModelSelect.value;
+      // 按推荐评分从高到低依次插入到 auto 之后（确保顺序与推荐排名完全一致）
+      for (let i = cleanModels.length - 1; i >= 0; i--) {
+        const m = cleanModels[i];
+        const existingOpt = [...geminiModelSelect.options].find((o) => o.value === m);
+        if (existingOpt) {
+          geminiModelSelect.insertBefore(existingOpt, geminiModelSelect.options[1] || null);
+        } else {
+          const tag = String(m).toLowerCase().includes("lite") ? "自动同步 · MINIMAL" : "自动同步 · LOW";
+          ensureGeminiModelOption(m, tag);
+        }
+      }
+      if (prevVal && [...geminiModelSelect.options].some((o) => o.value === prevVal)) {
+        geminiModelSelect.value = prevVal;
+      }
     }
     if (geminiModelsSyncTip) {
-      if (updatedAt && Array.isArray(models) && models.length > 0) {
-        geminiModelsSyncTip.textContent = `📡 模型库上次自动同步：${formatModelSyncTime(updatedAt)}（共 ${models.length} 个在役模型，自动屏蔽下架旧代）`;
+      if (updatedAt && cleanModels.length > 0) {
+        geminiModelsSyncTip.textContent = `📡 模型库上次自动同步：${formatModelSyncTime(updatedAt)}（共 ${cleanModels.length} 个在役模型，自动屏蔽下架旧代）`;
       } else {
-        geminiModelsSyncTip.textContent = "每 12 小时自动从 Google 同步最新在役模型，自动屏蔽下架旧代。";
+        geminiModelsSyncTip.textContent = "每 12 小时自动从 Google 同步最新在役模型，自动屏蔽已下架旧代（1.x / 2.x）。";
       }
     }
   }
@@ -1582,8 +1737,13 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (optGeminiOcrFallback) optGeminiOcrFallback.checked = data.optGeminiOcrFallback !== false;
 
-      if (nvidiaModelSelect && ALLOWED_NVIDIA_MODELS.includes(data.nvidiaModel)) {
-        nvidiaModelSelect.value = data.nvidiaModel;
+      if (nvidiaModelSelect) {
+        if (ALLOWED_NVIDIA_MODELS.includes(data.nvidiaModel)) {
+          nvidiaModelSelect.value = data.nvidiaModel;
+        } else {
+          nvidiaModelSelect.value = DEFAULT_NVIDIA_MODEL;
+          if (data.nvidiaModel) chrome.storage.local.set({ nvidiaModel: DEFAULT_NVIDIA_MODEL });
+        }
       }
       if (nvidiaRouteSelect && ALLOWED_SIMPLE_ROUTE_MODES.includes(data.nvidiaRouteMode)) {
         nvidiaRouteSelect.value = data.nvidiaRouteMode;
@@ -1593,7 +1753,8 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (groqBaseUrlInput && data.groqBaseUrl) groqBaseUrlInput.value = data.groqBaseUrl;
       if (groqTokenInput && data.groqProxyToken) groqTokenInput.value = data.groqProxyToken;
-      ocrLimitInput.value = data.ocrLimit || 25000;
+      const safeOcrLimit = Math.min(999999, Math.max(1, parseInt(data.ocrLimit, 10) || 25000));
+      ocrLimitInput.value = safeOcrLimit;
 
       updateCustomFieldsVisibility();
 
@@ -1605,7 +1766,7 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (!data.ocrMonth) {
         chrome.storage.local.set({ ocrMonth: monthKey });
       }
-      renderOcrStats(used, data.ocrLimit || 25000, monthKey);
+      renderOcrStats(used, safeOcrLimit, monthKey);
     });
   }
 
@@ -1658,7 +1819,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   if (nvidiaModelSelect) {
     nvidiaModelSelect.addEventListener("change", (e) => {
-      const val = ALLOWED_NVIDIA_MODELS.includes(e.target.value) ? e.target.value : "meta/llama-3.3-70b-instruct";
+      const val = ALLOWED_NVIDIA_MODELS.includes(e.target.value) ? e.target.value : DEFAULT_NVIDIA_MODEL;
       chrome.storage.local.set({ nvidiaModel: val }, () => showStatus("⚡ NVIDIA 模型已保存"));
     });
   }
@@ -1689,44 +1850,57 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  const handleCustomBaseUrlSaveDebounced = debounceFn(handleCustomBaseUrlSave, 280);
   if (groqBaseUrlInput) {
-    groqBaseUrlInput.addEventListener("input", handleCustomBaseUrlSave);
+    groqBaseUrlInput.addEventListener("input", handleCustomBaseUrlSaveDebounced);
     groqBaseUrlInput.addEventListener("change", handleCustomBaseUrlSave);
   }
   if (grantCustomPermBtn) {
     grantCustomPermBtn.addEventListener("click", () => {
       const check = validateCustomBaseUrlStrict(groqBaseUrlInput.value);
-      if (!check.ok || !check.origin) {
+      if (!check.ok || !check.permPattern) {
         showStatus("⚠️ " + (check.error || "请先填写有效的 https:// 自定义中转地址"), "#d93025");
         return;
       }
-      chrome.permissions.request({ origins: [check.origin + "/*"] }, (granted) => {
-        showStatus(granted ? ("✅ 已授权访问 " + check.origin) : "⚠️ 已取消域名授权", granted ? "#137333" : "#d93025");
+      chrome.permissions.request({ origins: [check.permPattern] }, (granted) => {
+        if (chrome.runtime.lastError) {
+          showStatus("⚠️ 权限请求失败：" + chrome.runtime.lastError.message, "#d93025");
+        } else {
+          showStatus(granted ? ("✅ 已授权访问 " + check.origin) : "⚠️ 已取消域名授权", granted ? "#137333" : "#d93025");
+        }
         refreshCustomOriginPermissionUI();
       });
     });
   }
   if (groqTokenInput) {
-    groqTokenInput.addEventListener("input", (e) => {
-      chrome.storage.local.set({ groqProxyToken: e.target.value.trim() }, () => showStatus("⚡ 中转令牌已保存"));
-    });
+    const saveGroqTokDebounced = debounceFn((v) => {
+      chrome.storage.local.set({ groqProxyToken: v.trim() }, () => showStatus("⚡ 中转令牌已保存"));
+    }, 260);
+    groqTokenInput.addEventListener("input", (e) => saveGroqTokDebounced(e.target.value));
   }
 
-  ocrLimitInput.addEventListener("input", (e) => {
-    const val = parseInt(e.target.value, 10) || 25000;
+  const saveOcrLimitDebounced = debounceFn((raw) => {
+    const parsed = parseInt(raw, 10);
+    const val = Number.isFinite(parsed) ? Math.min(999999, Math.max(1, parsed)) : 25000;
     chrome.storage.local.set({ ocrLimit: val }, () => {
       chrome.storage.local.get(["ocrUsed"], (d) => {
         renderOcrStats(d.ocrUsed || 0, val, currentMonthKey());
       });
     });
-  });
+  }, 260);
+  if (ocrLimitInput) {
+    ocrLimitInput.addEventListener("input", (e) => saveOcrLimitDebounced(e.target.value));
+  }
 
-  ocrResetBtn.addEventListener("click", () => {
-    if (!confirm("确认重置本月使用计数为 0？")) return;
-    const monthKey = currentMonthKey();
-    chrome.storage.local.set({ ocrUsed: 0, ocrMonth: monthKey }, () => {
-      renderOcrStats(0, parseInt(ocrLimitInput.value, 10) || 25000, monthKey);
-      showStatus("✅ 计数已重置");
+  if (ocrResetBtn) {
+    ocrResetBtn.addEventListener("click", () => {
+      if (!confirm("确认重置本月使用计数为 0？")) return;
+      const monthKey = currentMonthKey();
+      const curLim = Math.min(999999, Math.max(1, parseInt(ocrLimitInput ? ocrLimitInput.value : "25000", 10) || 25000));
+      chrome.storage.local.set({ ocrUsed: 0, ocrMonth: monthKey }, () => {
+        renderOcrStats(0, curLim, monthKey);
+        showStatus("✅ 计数已重置");
+      });
     });
-  });
+  }
 })();

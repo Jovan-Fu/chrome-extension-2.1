@@ -8,17 +8,18 @@
 
 1. **🪄 极简「智能 AI Key 池」（一个框随便丢，全自动识别与多 Key 轮询防限流）**：
    * 打开插件 **「🔍 OCR/AI」** 只需把任意 Key 粘进输入框点加入（支持一次贴多个，换行/逗号/空格分隔），自动归类打标：
-     * `AIza...` ➔ **🟢 Google Gemini**（推荐：小语种语音直出识别+翻译、文本翻译、OCR 视觉兜底）
-     * `nvapi-...` ➔ **💚 NVIDIA NIM**（强力大模型翻译，省 Gemini 额度）
-     * `gsk_...` ➔ **⚡ Groq**（备选语音 Whisper + Llama 70B 翻译）
-     * `K8...` ➔ **📷 OCR.Space**（可选，不填亦可使用默认公共 Key）
-   * **全部容错默认开启，零调试**：
-     * **同平台多 Key 自动轮询**：放多个 Gemini / Groq / NVIDIA / OCR Key 时，遇 `429` 限流自动秒切下一个 Key；
+     * `AIza...` / `AQ....` ➔ **🟢 Google Gemini / Vertex AI Express**（推荐：最新 `gemini-3.5-flash-lite` / `gemini-3.8-flash` / `gemini-4-hydrogen`，小语种语音直出识别+翻译、文本翻译、OCR 视觉兜底；彻底淘汰已下架 `1.x/2.x`）
+     * `nvapi-...` ➔ **💚 NVIDIA NIM**（欧美主流在役模型：`meta/llama-4-scout-17b-16e-instruct`、`nemotron-3.5`、`gemma-4`、`mistral-large-3`，省 Gemini 额度）
+     * `gsk_...` ➔ **⚡ Groq**（备选语音 `whisper-large-v3-turbo` 极速转写 + `openai/gpt-oss-20b` / `llama-3.3-70b` 翻译）
+     * `K8...` / `ocr:Key` ➔ **📷 OCR.Space**（可选，不填亦可使用默认公共 Key）
+   * **全部容错默认开启，全面提速零调试**：
+     * **15 分钟通道健康度缓存 + 并发一键体检**：自动模式记住当前最快的健康通道（直连或 GAS 后端中转），免去 VPN 环境下每次重复等超时；`AQ.` 探测与「⚡ 一键体检」全面并发化；
+     * **同平台多 Key 自动轮询**：放多个 Gemini / Groq / NVIDIA / OCR Key 时，遇 `429` 限流免长睡直接秒切下一个 Key 或备选档位；
      * **⚡ 多平台 0 秒字幕直抓（默认开启）**：YouTube（普通视频 & Shorts）、TikTok、Facebook、Instagram 及任意带字幕轨视频，**0 秒秒抓官方/自动字幕并极速翻译**，不用等视频播完；无字幕轨视频自动无缝切换录音听写，弹窗支持「🎙️ 改用录音重提」；
-     * **语音识别默认优先极速 Gemini `Flash-Lite`**：攻克马达加斯加语等 100+ 小语种，免去旗舰思考模型免费层重排队，一步出准确原文+完整中文翻译；仅放 Groq Key 时自动使用 Groq Whisper；MV3 长连接保活 + 实时跳秒进度显示；
-     * **图片文字识别 (OCR) 默认关闭**：谁需要谁在「🎛️ 选项」开启或在截图弹窗按需勾选；默认走 OCR.Space，不可用/429/识别为空时自动切池内 Google Gemini 视觉兜底；
-     * **VPN 与双重自动更新**：遇 VPN 403 或地区不支持自动切 **GAS 后端中转**；每 12 小时自动向 Google 同步最新在役 Gemini 模型（自动淘汰下架旧代，免手动改代码），并支持在「⚙️ 配置」填写 GitHub 仓库自动检测插件新版本（角标 `NEW` + 弹窗下载横幅）；支持 **「⚡ 一键体检」** 检测池内全部 Key。
-   * **导出配置新增「包含 AI Key 池」开关（默认不勾选）**：发同事保持不勾安全零泄露，自己跨浏览器迁移一键勾选同步！
+     * **语音识别默认优先极速 Gemini 3.5/4**：攻克马达加斯加语等 100+ 小语种，免去重思考排队，一步出准确原文+完整中文翻译；仅放 Groq Key 时自动使用极速 `whisper-large-v3-turbo`（可选切 `whisper-large-v3`）；MV3 长连接保活 + 实时跳秒进度显示；
+     * **图片文字识别 (OCR) 默认关闭**：谁需要谁在「🎛️ 选项」开启或在截图弹窗按需勾选；默认走 OCR.Space（Engine 2 自动多语种识别），不可用/429/识别为空时自动切池内 Google Gemini 视觉兜底；
+     * **VPN 与双重自动更新**：遇 VPN 403 或地区不支持自动切 **GAS 后端中转**；每 12 小时自动向 Google 同步最新在役 Gemini 模型（自动淘汰下架旧代，免手动改代码），并支持在「⚙️ 配置」填写 GitHub 仓库自动检测插件新版本（角标 `NEW` + 弹窗下载横幅，清空即关闭）；
+   * **导出配置新增「包含 AI Key 池」开关（默认不勾选）**：发同事保持不勾安全零泄露（取消勾选自动清空预览快照防误复制），自己跨浏览器迁移一键勾选二次确认同步！
 
 ## ✨ v2.3.x 核心特性延续
 
@@ -37,7 +38,7 @@
 4. **🎙️ 长视频防漏内容**：
    * 新增 **「完整视频（自动播完停止，上限 30 分钟）」** 及 `10 分钟 / 15 分钟` 时长档位，默认 **2.0x 极速**录制并新增 **`3.0x 极限加速`**（保调不静音，可选 `1.0x / 1.5x / 2.0x / 3.0x`）；
    * 缓冲/暂停自动暂停录制不误扣时长，自动检测循环短视频防重复录制，彻底修复 **「⏮️ 从头识别」** 真正清空归零重录；
-   * 语音码率优化 + 超长视频自动分段转写 + 长文本语义分块翻译（防 `max_tokens` 截断）；本地台词缓存自动限制 50 条 / 7 天并支持一键清空。
+   * 语音码率优化 + 超长视频自动分段转写 + 长文本语义分块并发翻译（防 `max_tokens` 截断）；本地台词缓存自动限制 30 条 / 3.5MB / 7 天并支持一键清空。
 5. **📅 修复日期/分类检测机制**：
    * 横/竖排全部改按表格真实可见内容（`getDisplayValues()` + 纯文本 `@`）定位，手动把表格里今天的日期改成昨天后，下次上传会准确在顶部新开一行；
    * 统一采用本地时区日期，修复零点跨天错位。
@@ -51,7 +52,7 @@
      * **📊 互动独立一行（默认关闭）**：在 Google Sheets 预览图紧下方写入专属互动单元格（横排独立行 / 竖排独立列，需更新部署新版 `apps_script.gs`）。
 8. **🎧 语音防幻觉与防串台加固（v2.3.1）**：
    * 录音自动保持视频发声并接入 `AnalyserNode` 实时音量检测，全静音自动拦截防 Whisper 胡编；
-   * 按视口可见交集面积锁定当前视频，切视频立即停止防混录，默认升级 `whisper-large-v3` 满血模型并过滤静音幻觉段。
+   * 按视口可见交集面积锁定当前视频，切视频立即停止防混录，默认使用极速 `whisper-large-v3-turbo`（可选切换 `whisper-large-v3` 高精度）并过滤静音幻觉段。
 
 ---
 
@@ -81,7 +82,7 @@
 ### 第三步：受限表格/网盘专用 — 导入 GCP 服务账号 (JSON)（公开文档跳过）
 
 如果目标表格或网盘因包含其他资料处于**受限（非公开）**状态：
-1. 在插件「**⚙️ 配置 → 🔐 GCP 服务账号 (JSON)**」点击 **「📂 选择 JSON 文件」** 或 **「📋 粘贴 JSON 文本」** 导入对应高低配的 GCP 服务账号 JSON；
+1. 在插件「**⚙️ 配置 → 🔐 GCP 服务账号 (JSON)**」点击 **「📂 选择 JSON 文件」** 或 **「📋 粘贴 JSON 文本」** 导入对应 GCP 服务账号 JSON；
 2. 点击 **「📋 复制服务账号邮箱」**；
 3. 打开受限的 Google 表格和网盘根文件夹 → 点击右上角 **「共享 (Share)」** → 将该邮箱添加为 **「编辑器 (Editor)」** 即可直接读写。
 
@@ -90,7 +91,7 @@
 ### 第四步：往「🪄 智能 AI Key 池」丢入 Key（10 秒搞定）
 
 打开插件「**🔍 OCR/AI**」页，把你手头任意免费 Key 直接粘进输入框点 **「➕ 自动识别并加入池子」** 即可（支持一次粘贴多个、同平台丢多个自动轮询防 429）：
-* **🟢 Google Gemini Key（`AIza...`，最推荐）**：到 [aistudio.google.com](https://aistudio.google.com) 免费获取，丢入即可解锁小语种语音识别+翻译与 OCR 视觉兜底；
+* **🟢 Google Gemini / Vertex Key（`AIza...` / `AQ....`，最推荐）**：到 [aistudio.google.com](https://aistudio.google.com) 或 Google Cloud Vertex AI Express 获取，丢入即可解锁小语种语音识别+翻译与 OCR 视觉兜底；
 * **💚 NVIDIA NIM Key（`nvapi-...`，可选）**：到 [build.nvidia.com](https://build.nvidia.com) 免费获取，自动分担大模型翻译；
 * **⚡ Groq API Key（`gsk_...`，可选）**：到 [console.groq.com](https://console.groq.com) 免费获取，作语音/翻译备选；
 * **📷 OCR.Space Key（`K8...`，可选）**：图片识字默认关闭，开启后默认先走 OCR.Space（不填用公共 Key），不可用时自动切池内 Gemini 兜底；
@@ -101,20 +102,24 @@
 ## 📁 项目文件架构
 
 ```text
-├── manifest.json                   # Chrome 扩展清单 (Manifest V3, v2.4)
-├── background.js                   # Service Worker：Gemini/NVIDIA/Groq 三引擎容灾、动态模型探测、视觉 OCR 兜底、防吞字翻译
-├── content.js                      # 页面交互引擎：大内容框、高清灯箱、三档重要度、四平台互动抓取、一步直出音频引擎
+├── manifest.json                   # Chrome 扩展清单 (Manifest V3, v2.4, 精确主机白名单 + 标准正方图标)
+├── background.js                   # Service Worker：Gemini/Vertex/NVIDIA/Groq 多引擎容灾、通道缓存、并发体检与防吞字翻译
+├── content.js                      # 页面交互引擎：大内容框、高清灯箱、三档重要度、四平台互动抓取、0秒字幕与保真音频引擎
 ├── content.css                     # 悬浮工具栏、放大视图弹窗、灯箱、互动条、三档高亮与台词弹窗样式
-├── popup.html                      # 扩展配置面板（三引擎 Key 与诊断、互动双开关、GCP JSON 导入与长视频选项）
-├── popup.js                        # 扩展弹窗控制逻辑、多通道诊断与配置导入导出（自动排除全部个人 Key）
-├── apps_script.gs                  # Google Apps Script 后端（Drive/Sheets 同步、三引擎 VPN 中转、互动独立行、三档高亮）
+├── popup.html                      # 扩展配置面板（智能 Key 池、最新在役模型、互动双开关、GCP JSON 导入与导出）
+├── popup.js                        # 扩展弹窗控制逻辑、一键并发体检与配置安全导入导出
+├── icon16.png / icon32.png / icon48.png / icon128.png # Chrome 商店合规正方形多尺寸图标
+├── icon.png                        # 原始高分辨率源图
+├── apps_script.gs                  # Google Apps Script 后端模板（Drive/Sheets 同步、三引擎 VPN 中转、互动独立行、三档高亮）
 ├── cloudflare-worker-groq-proxy.js # 可选：Cloudflare Workers Groq 反向代理部署模板
-├── icon.png                        # 扩展应用图标
 ├── LICENSE                         # MIT 开源许可证
 ├── CHANGELOG.md                    # 版本更新日志
 ├── .gitignore                      # Git 忽略配置
+├── 安全审核报告.md                  # 深度安全与上架前自检报告
 └── README.md                       # 项目详细说明文档
 ```
+
+> 💡 **上架 Chrome 应用商店打包提示**：提交至 Chrome Web Store 打包 `.zip` 时，仅需打包扩展运行文件（`manifest.json`、`background.js`、`content.js`、`content.css`、`popup.html`、`popup.js`、`icon16.png`、`icon32.png`、`icon48.png`、`icon128.png`）；`apps_script.gs`、`cloudflare-worker-groq-proxy.js` 与 Markdown 文档供本地/后端部署参考，无需打入商店安装包。
 
 ---
 

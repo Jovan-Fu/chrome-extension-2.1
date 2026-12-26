@@ -27,6 +27,21 @@
 - **📤 导出配置新增「包含 AI Key 池」独立开关**：
   - 默认不勾选（发给同事安全零泄露）；自己多浏览器切换时勾选即可连同 Key 池一键导入迁移。
 
+### 深度自检、最新模型对齐与全链路提速加固（2026-12-25，保持 v2.4）
+- **🤖 全面更新至最新在役模型 & 合规清理**：
+  - 彻底清除已下架的 Gemini `1.x / 2.x`（含 `2.5`）及过期预览名；同步支持 AI Studio（`AIza...`）与 Vertex AI Express（`AQ....`），优先 `gemini-3.5-flash-lite`、`gemini-3.8-flash`、`gemini-4-hydrogen`、`gemini-3.1-flash-lite`（均启用 `thinkingLevel` 极速低延迟）；
+  - NVIDIA NIM 全面更新为欧美主流最新在役模型（默认 `meta/llama-4-scout-17b-16e-instruct`，另含 `nvidia/nemotron-3.5-lightning-30b-a3b`、`nvidia/nemotron-3-ultra-550b-a55b`、`google/gemma-4-31b-it`、`mistralai/mistral-large-3-675b-instruct-2512`、`meta/llama-3.3-70b-instruct`，自动迁移旧配置）；
+  - Groq 语音默认切至极速 `whisper-large-v3-turbo`（快 3~4 倍，保留 `whisper-large-v3` 选项），翻译升级为 `openai/gpt-oss-20b → llama-3.3-70b-versatile → llama-3.1-8b-instant` 快切链。
+- **⚡ 全面提速（解决 Groq & Google Key 慢卡顿）**：
+  - 新增 15 分钟通道健康度缓存（自动模式遇 VPN 超时切 GAS 成功后，后续请求直走 GAS 免反复干等）；
+  - 拆分 `geminiQueue` / `nvidiaQueue` / `groqQueue` 独立队列，并发化 `AQ.` 探测与「⚡ 一键体检」，翻译分块支持死引擎熔断与 2 路并发，429 限流快切多 Key/降档不再长睡；
+  - `apps_script.gs` 接入 `CacheService` 缓存 GCP SA OAuth Token（50 分钟）与 Drive 权限（6 小时）并关闭重复授权邮件通知。
+- **🐛 上架前深度自检修复（P0/P1 全清零）**：
+  - **修复 MV3 长连接断连误杀死锁**：正常返回后不再将请求标为取消，彻底解决 Groq Whisper 后续翻译及长视频第 2 段被误中止、悬浮条残留与锁死问题；
+  - **修复「互动独立一行」表格排版与旧 GAS 静默失败**：`apps_script.gs` 支持同日中途开关 `optMetricsRow` 自动扩/缩行且不压扁竖排旧缩略图、不缩小表头字号；后台自动识别线上旧版 GAS 并在前端给出醒目升级提示；增强 FB Reels 互动抓取（深度 22 层 + Relay JSON 兜底）并修复西/德/繁中数字误解析与 YT Shorts 评论数误入播放量问题；
+  - **修复 MV3 字幕代理 `redirect: "manual"` 返回 `status: 0` 问题**：改为 `redirect: "follow"` + 读取正文前二次白名单校验最终落地 URL；
+  - **修复 Popup 导出取消勾选敏感项后误复制旧明文快照、删默认分类清空列表、导入覆写状态提示、截图把浮层拍进画面、音频静音误判与多处边界 Bug**；补齐 Chrome 应用商店规范的 `16/32/48/128px` 正方形多尺寸图标。
+
 ---
 
 ## [v2.3.1] — 2026-12-19（音频捕获防串台修复 + 四平台互动数据自动抓取）
@@ -77,7 +92,7 @@
   - 后台加入 OCR / Groq 全局串行队列节流、旧弹窗切走自动取消作废任务、`429` 自动退避重试；
   - 前端加入自动 OCR `600ms` 防抖、同图内存缓存、「连截模式暂停自动 OCR」开关及语音识别全局单实例任务复用锁。
 - **受限文档支持与无感底层优化**：
-  - 完整保留插件端「🔐 GCP 服务账号 (JSON)」一键文件选择 / 文本粘贴 / 复制邮箱 / 可选团队配置导出，普通公开文档留空即用，受限表格与网盘导入高低配 JSON 即刻打通；
+  - 完整保留插件端「🔐 GCP 服务账号 (JSON)」一键文件选择 / 文本粘贴 / 复制邮箱 / 可选团队配置导出，普通公开文档留空即用，受限表格与网盘导入服务账号 JSON 即刻打通；
   - 网盘截图默认凭链接可见，Google Sheets 开箱直接显示高清缩略图；
   - 修复 Drive 查询与 Sheets 公式转义，优化后台消息来源校验与截图频控自动重试。
 

@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "116",
   "name": "智能截图助手 Pro",
   "version": "2.4",
   "description": "多平台一键截图、Google Gemini / Groq 语音转台词、Gemini / NVIDIA / Groq AI 翻译与视觉 OCR 兜底、四平台互动抓取、三档高亮归档至 Google Drive / Sheets",
@@ -71,12 +72,17 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_icon": "icon.png"
+    "default_icon": {
+      "16": "icon16.png",
+      "32": "icon32.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
   },
   "icons": {
-    "16": "icon.png",
-    "32": "icon.png",
-    "48": "icon.png",
-    "128": "icon.png"
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
   }
 }
