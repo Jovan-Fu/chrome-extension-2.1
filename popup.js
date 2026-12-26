@@ -140,10 +140,10 @@ function detectApiKeyType(rawToken) {
     const k = s.replace(/^ocr\s*[:=]\s*/i, "").trim();
     return k.length >= 6 ? { type: "ocr", key: k } : null;
   }
-  const stripped = s.replace(/^(?:google|gemini|nvidia|nim|groq|api[_-]?key|key)\s*[:=]\s*/i, "").trim();
+  const stripped = s.replace(/^(?:google|gemini|vertex|vertex[_-]?ai|nvidia|nim|groq|api[_-]?key|key)\s*[:=]\s*/i, "").trim();
   const k = stripped || s;
 
-  if (/^AIza[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "gemini", key: k };
+  if (/^AIza[0-9A-Za-z_-]{20,}$/.test(k) || /^AQ\.[0-9A-Za-z._-]{20,}$/.test(k)) return { type: "gemini", key: k };
   if (/^nvapi-[0-9A-Za-z_-]{20,}$/.test(k)) return { type: "nvidia", key: k };
   if (/^gsk_[0-9A-Za-z0-9_-]{20,}$/.test(k)) return { type: "groq", key: k };
   if (/^helloworld$/i.test(k) || /^K\d{10,20}$/.test(k) || /^OCRS[0-9A-Za-z]{8,24}$/i.test(k) || /^[0-9a-f]{10,16}$/i.test(k)) {
@@ -284,6 +284,33 @@ document.addEventListener("DOMContentLoaded", () => {
     if (parts.length < 2) return "";
     const repo = `${parts[0]}/${parts[1]}`;
     return /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repo) ? repo : "";
+  }
+
+  function resolveConfiguredUpdateRepoPopup(storedVal) {
+    if (storedVal === "") return "";
+    if (typeof storedVal === "string" && storedVal.trim()) {
+      return normalizeGithubRepoPopup(storedVal);
+    }
+    return DEFAULT_UPDATE_REPO;
+  }
+
+  function isSafeGithubDownloadUrlPopup(rawUrl, expectedRepo) {
+    try {
+      const u = new URL(String(rawUrl || ""));
+      if (u.protocol !== "https:" || u.username || u.password) return false;
+      const h = u.hostname.toLowerCase();
+      const p = u.pathname.toLowerCase();
+      const normRepo = expectedRepo ? normalizeGithubRepoPopup(expectedRepo).toLowerCase() : "";
+      if (h === "github.com" || h === "codeload.github.com") {
+        return normRepo ? p.startsWith(`/${normRepo}/`) : false;
+      }
+      if (h === "api.github.com") {
+        return normRepo ? p.startsWith(`/repos/${normRepo}/`) : false;
+      }
+      return h === "objects.githubusercontent.com" || h === "release-assets.githubusercontent.com";
+    } catch (e) {
+      return false;
+    }
   }
 
   let latestUpdateMeta = null;
@@ -514,15 +541,19 @@ document.addEventListener("DOMContentLoaded", () => {
     if (data.folderId)  folderInput.value    = data.folderId;
 
     if (optAutoUpdate) optAutoUpdate.checked = data.optAutoCheckUpdate !== false;
-    const effectiveRepo = normalizeGithubRepoPopup(data.updateRepo) || DEFAULT_UPDATE_REPO;
+    const effectiveRepo = resolveConfiguredUpdateRepoPopup(data.updateRepo);
     if (updateRepoInput) updateRepoInput.value = effectiveRepo;
-    if (data.updateStatus && data.updateStatus.repo === effectiveRepo) {
+    if (effectiveRepo && data.updateStatus && data.updateStatus.repo === effectiveRepo) {
       renderUpdateStatusUI({ configured: true, ...data.updateStatus }, data.dismissedUpdateVersion);
     } else {
       renderUpdateStatusUI(null, "");
-      if (updateCheckInfo) updateCheckInfo.textContent = `默认监测 ${effectiveRepo} 最新版本`;
+      if (updateCheckInfo) {
+        updateCheckInfo.textContent = effectiveRepo
+          ? `默认监测 ${effectiveRepo} 最新版本`
+          : "已清空更新仓库（当前不自动检查插件版本）";
+      }
     }
-    if (data.optAutoCheckUpdate !== false) {
+    if (effectiveRepo && data.optAutoCheckUpdate !== false) {
       chrome.runtime.sendMessage({ action: "checkExtensionUpdate", force: false, repo: effectiveRepo }, (res) => {
         if (!chrome.runtime.lastError && res && res.success) {
           renderUpdateStatusUI(res, res.dismissed ? res.latestVersion : "");
@@ -582,9 +613,11 @@ document.addEventListener("DOMContentLoaded", () => {
     updateRepoInput.addEventListener("change", (e) => {
       const raw = e.target.value.trim();
       if (!raw) {
-        updateRepoInput.value = DEFAULT_UPDATE_REPO;
-        chrome.storage.local.set({ updateRepo: DEFAULT_UPDATE_REPO }, () => {
-          showStatus("⚡ 已恢复默认更新仓库：" + DEFAULT_UPDATE_REPO);
+        chrome.storage.local.set({ updateRepo: "" }, () => {
+          renderUpdateStatusUI(null, "");
+          if (updateCheckInfo) updateCheckInfo.textContent = "已清空更新仓库（当前不自动检查插件版本）";
+          chrome.runtime.sendMessage({ action: "checkExtensionUpdate", force: false, repo: "" });
+          showStatus("⚡ 已清空更新仓库，已停止自动检查插件版本");
         });
         return;
       }
@@ -600,7 +633,15 @@ document.addEventListener("DOMContentLoaded", () => {
   if (checkUpdateBtn) {
     checkUpdateBtn.addEventListener("click", () => {
       const raw = updateRepoInput ? updateRepoInput.value.trim() : "";
-      const normalized = normalizeGithubRepoPopup(raw) || DEFAULT_UPDATE_REPO;
+      if (!raw) {
+        showStatus("⚠️ 请先填写 GitHub 仓库（如 " + DEFAULT_UPDATE_REPO + "）", "#d93025");
+        return;
+      }
+      const normalized = normalizeGithubRepoPopup(raw);
+      if (!normalized) {
+        showStatus("⚠️ 仓库格式无效，请输入 用户名/仓库名 或 GitHub 仓库链接", "#d93025");
+        return;
+      }
       if (updateRepoInput) updateRepoInput.value = normalized;
       chrome.storage.local.set({ updateRepo: normalized });
       checkUpdateBtn.disabled = true;
@@ -622,8 +663,11 @@ document.addEventListener("DOMContentLoaded", () => {
   if (updateDownloadBtn) {
     updateDownloadBtn.addEventListener("click", () => {
       const targetUrl = (latestUpdateMeta && (latestUpdateMeta.downloadUrl || latestUpdateMeta.releaseUrl)) || "";
-      if (/^https:\/\/(?:github\.com|objects\.githubusercontent\.com|api\.github\.com)\//i.test(targetUrl)) {
+      const targetRepo = (latestUpdateMeta && latestUpdateMeta.repo) || "";
+      if (isSafeGithubDownloadUrlPopup(targetUrl, targetRepo)) {
         chrome.tabs.create({ url: targetUrl });
+      } else {
+        showStatus("⚠️ 下载链接未通过目标仓库安全校验，已拦截打开", "#d93025");
       }
     });
   }
@@ -769,7 +813,7 @@ document.addEventListener("DOMContentLoaded", () => {
         catDateMode:         data.catDateMode !== false,
         optInstantSubtitles: data.optInstantSubtitles !== false,
         optAutoCheckUpdate:  data.optAutoCheckUpdate !== false,
-        updateRepo:          normalizeGithubRepoPopup(data.updateRepo) || DEFAULT_UPDATE_REPO,
+        updateRepo:          resolveConfiguredUpdateRepoPopup(data.updateRepo),
         speechDuration:      ALLOWED_DURATIONS.includes(data.speechDuration) ? data.speechDuration : 0,
         speechModel:         ALLOWED_SPEECH_MODELS.includes(data.speechModel) ? data.speechModel : "whisper-large-v3",
         speechSpeed:         ALLOWED_SPEEDS.includes(data.speechSpeed) ? data.speechSpeed : 2,
@@ -895,9 +939,17 @@ document.addEventListener("DOMContentLoaded", () => {
     if (typeof config.catDateMode === "boolean")         toSave.catDateMode         = config.catDateMode;
     if (typeof config.optInstantSubtitles === "boolean") toSave.optInstantSubtitles = config.optInstantSubtitles;
     if (typeof config.optAutoCheckUpdate === "boolean")  toSave.optAutoCheckUpdate  = config.optAutoCheckUpdate;
+    let pendingImportRepo = null;
     if (typeof config.updateRepo === "string") {
-      const normRepo = normalizeGithubRepoPopup(config.updateRepo);
-      if (normRepo || config.updateRepo.trim() === "") toSave.updateRepo = normRepo;
+      const trimmedRepo = config.updateRepo.trim();
+      const normRepo = normalizeGithubRepoPopup(trimmedRepo);
+      if (normRepo) {
+        pendingImportRepo = normRepo;
+      } else if (trimmedRepo === "") {
+        pendingImportRepo = "";
+      } else {
+        warnings.push("已跳过格式无效的更新仓库");
+      }
     }
     if (typeof config.speechDuration === "number" && ALLOWED_DURATIONS.includes(config.speechDuration)) {
       toSave.speechDuration = config.speechDuration;
@@ -915,7 +967,7 @@ document.addEventListener("DOMContentLoaded", () => {
       toSave.translateProvider = config.translateProvider;
     }
     if (typeof config.geminiModel === "string" && (config.geminiModel === "auto" || /^[a-zA-Z0-9._-]{2,80}$/.test(config.geminiModel))) {
-      if (/^gemini-[12](?:\.\d+)?(?:-|$)/i.test(config.geminiModel)) {
+      if (/^gemini-(?:1(?:\.\d+)?|2\.0)(?:-|$)/i.test(config.geminiModel)) {
         toSave.geminiModel = "auto";
         warnings.push("旧版已下架 Gemini 模型已自动升级为极速 Flash-Lite");
       } else {
@@ -1067,32 +1119,54 @@ document.addEventListener("DOMContentLoaded", () => {
       showStatus("✅ 配置导入成功！请刷新目标网页生效" + suffix);
     });
 
-    if (importedPool.length > 0) {
-      chrome.storage.local.get(["aiKeyPool"], (cur) => {
-        const existingPool = Array.isArray(cur.aiKeyPool) ? cur.aiKeyPool : [];
-        if (existingPool.length > 0) {
-          const okMerge = confirm(
-            `导入的配置包含 ${importedPool.length} 个 AI Key，你本地已有 ${existingPool.length} 个 Key。\n\n点「确定」：合并保留本地原有 Key 并追加新 Key（推荐）\n点「取消」：跳过导入 Key，仅导入其余基础配置`
-          );
-          if (okMerge) {
-            const seen = new Set(existingPool.map((x) => x && x.key).filter(Boolean));
-            const merged = existingPool.slice();
-            let added = 0;
-            for (const item of importedPool) {
-              if (!seen.has(item.key) && merged.length < 50) {
-                seen.add(item.key);
-                merged.push(item);
-                added++;
-              }
-            }
-            Object.assign(toSave, buildKeyPoolStoragePatch(merged));
-            warnings.push(added > 0 ? `已合并新增 ${added} 个 AI Key` : "导入 Key 均已存在，保留本地池");
+    if (importedPool.length > 0 || pendingImportRepo !== null) {
+      chrome.storage.local.get(["aiKeyPool", "updateRepo"], (cur) => {
+        if (pendingImportRepo !== null) {
+          const curEffectiveRepo = resolveConfiguredUpdateRepoPopup(cur.updateRepo);
+          const normPendingLower = pendingImportRepo.toLowerCase();
+          if (
+            pendingImportRepo === "" ||
+            normPendingLower === curEffectiveRepo.toLowerCase() ||
+            normPendingLower === DEFAULT_UPDATE_REPO.toLowerCase()
+          ) {
+            toSave.updateRepo = pendingImportRepo;
           } else {
-            warnings.push("已跳过导入 AI Key 池");
+            const okRepo = confirm(
+              `⚠️ 安全确认：导入的配置试图将「插件自动更新仓库」更改为第三方仓库：\n\n  ${pendingImportRepo}\n\n请仅在确认该 GitHub 仓库完全可信时点「确定」，否则点「取消」保留原更新仓库（${curEffectiveRepo || "未配置"}）。`
+            );
+            if (okRepo) {
+              toSave.updateRepo = pendingImportRepo;
+            } else {
+              warnings.push("已拦截第三方更新仓库变更");
+            }
           }
-        } else {
-          Object.assign(toSave, buildKeyPoolStoragePatch(importedPool));
-          warnings.push(`已导入 ${importedPool.length} 个 AI Key`);
+        }
+        if (importedPool.length > 0) {
+          const existingPool = Array.isArray(cur.aiKeyPool) ? cur.aiKeyPool : [];
+          if (existingPool.length > 0) {
+            const okMerge = confirm(
+              `导入的配置包含 ${importedPool.length} 个 AI Key，你本地已有 ${existingPool.length} 个 Key。\n\n点「确定」：合并保留本地原有 Key 并追加新 Key（推荐）\n点「取消」：跳过导入 Key，仅导入其余基础配置`
+            );
+            if (okMerge) {
+              const seen = new Set(existingPool.map((x) => x && x.key).filter(Boolean));
+              const merged = existingPool.slice();
+              let added = 0;
+              for (const item of importedPool) {
+                if (!seen.has(item.key) && merged.length < 50) {
+                  seen.add(item.key);
+                  merged.push(item);
+                  added++;
+                }
+              }
+              Object.assign(toSave, buildKeyPoolStoragePatch(merged));
+              warnings.push(added > 0 ? `已合并新增 ${added} 个 AI Key` : "导入 Key 均已存在，保留本地池");
+            } else {
+              warnings.push("已跳过导入 AI Key 池");
+            }
+          } else {
+            Object.assign(toSave, buildKeyPoolStoragePatch(importedPool));
+            warnings.push(`已导入 ${importedPool.length} 个 AI Key`);
+          }
         }
         commitImport();
       });
@@ -1150,7 +1224,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function isRetiredGeminiModel(modelId) {
-    return /^gemini-[12](?:\.\d+)?(?:-|$)/i.test(String(modelId || "").trim());
+    return /^gemini-(?:1(?:\.\d+)?|2\.0)(?:-|$)/i.test(String(modelId || "").trim());
   }
 
   function ensureGeminiModelOption(modelId, labelSuffix) {
@@ -1185,7 +1259,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (currentPool.length === 0) {
       const empty = document.createElement("div");
       empty.className = "pool-empty";
-      empty.textContent = "池子还是空的 — 丢入任意 Google Gemini Key (AIza...) 即可开箱解锁小语种语音识别、AI 翻译与 OCR 视觉兜底";
+      empty.textContent = "池子还是空的 — 丢入任意 Google Gemini Key (AIza... / AQ....) 即可开箱解锁小语种语音识别、AI 翻译与 OCR 视觉兜底";
       keyPoolList.appendChild(empty);
       return;
     }
@@ -1248,7 +1322,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     const { valid, unknown } = parseBatchKeysFromText(raw);
     if (valid.length === 0) {
-      showStatus("❌ 未识别到有效 Key（支持 AIza… / nvapi-… / gsk_… / K8… 或 ocr:Key）", "#d93025");
+      showStatus("❌ 未识别到有效 Key（支持 AIza… / AQ.… / nvapi-… / gsk_… / K8… 或 ocr:Key）", "#d93025");
       return;
     }
 

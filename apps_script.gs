@@ -510,11 +510,65 @@ function handleGroqTranscribeRelay_(data) {
 //  Google Gemini & NVIDIA NIM 后端中转（解决 VPN 封控与地区限制）
 // ============================================================
 
+var VERTEX_EXPRESS_BASE_ = "https://aiplatform.googleapis.com/v1/publishers/google/models";
+var VERTEX_EXPRESS_PROBE_MODELS_ = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.1-flash-lite-preview",
+  "gemini-3-flash-preview",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash"
+];
+
+function isVertexExpressKey_(key) {
+  return /^AQ\.[0-9A-Za-z._-]{20,}$/.test(String(key || "").trim());
+}
+
 function handleGeminiTestRelay_(data) {
   var geminiKey = (data && typeof data.geminiKey === "string") ? data.geminiKey.trim() : "";
   if (!geminiKey) {
     return jsonOutput_({ status: "error", httpCode: 400, ok: false, message: "缺少 geminiKey" });
   }
+  if (isVertexExpressKey_(geminiKey)) {
+    var lastResp = null;
+    for (var i = 0; i < VERTEX_EXPRESS_PROBE_MODELS_.length; i++) {
+      var probeModel = VERTEX_EXPRESS_PROBE_MODELS_[i];
+      var probeUrl = VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(probeModel) + ":generateContent";
+      var pResp = UrlFetchApp.fetch(probeUrl, {
+        method: "post",
+        contentType: "application/json",
+        headers: {
+          "x-goog-api-key": geminiKey,
+          "Accept": "application/json"
+        },
+        payload: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "hi" }] }],
+          generationConfig: { maxOutputTokens: 4 }
+        }),
+        muteHttpExceptions: true
+      });
+      var pCode = pResp.getResponseCode();
+      if (pCode >= 200 && pCode < 300) {
+        return jsonOutput_({
+          status: "success",
+          ok: true,
+          httpCode: pCode,
+          data: {
+            models: [{ name: "models/" + probeModel, supportedGenerationMethods: ["generateContent"] }]
+          }
+        });
+      }
+      lastResp = pResp;
+      if (pCode === 404 || pCode === 429) {
+        continue;
+      }
+      return buildGroqRelayResponse_(pResp);
+    }
+    return lastResp ? buildGroqRelayResponse_(lastResp) : jsonOutput_({ status: "error", httpCode: 404, ok: false, message: "未探测到可用 Vertex Express 模型" });
+  }
+
   var resp = UrlFetchApp.fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", {
     method: "get",
     headers: {
@@ -617,7 +671,9 @@ function handleGeminiGenerateRelay_(data) {
     }
   }
 
-  var url = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(rawModel) + ":generateContent";
+  var url = isVertexExpressKey_(geminiKey)
+    ? (VERTEX_EXPRESS_BASE_ + "/" + encodeURIComponent(rawModel) + ":generateContent")
+    : ("https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(rawModel) + ":generateContent");
   var resp = UrlFetchApp.fetch(url, {
     method: "post",
     contentType: "application/json",

@@ -848,7 +848,21 @@ async function fetchWithQuickTimeout(url, options, timeoutMs) {
 
 function pickBestYouTubeCaptionTrack(tracks) {
   if (!Array.isArray(tracks) || tracks.length === 0) return null;
-  const valid = tracks.filter((t) => t && typeof t.baseUrl === "string" && t.baseUrl.startsWith("https://"));
+  const valid = tracks.filter((t) => {
+    if (!t || typeof t.baseUrl !== "string") return false;
+    try {
+      const u = new URL(t.baseUrl);
+      return (
+        u.protocol === "https:" &&
+        !u.username &&
+        !u.password &&
+        matchesDomainSuffix(u.hostname, "youtube.com") &&
+        u.pathname === "/api/timedtext"
+      );
+    } catch (e) {
+      return false;
+    }
+  });
   if (valid.length === 0) return null;
   // 优先人工上传字幕（非 asr），同级优先非翻译原语言轨
   const manual = valid.filter((t) => t.kind !== "asr");
